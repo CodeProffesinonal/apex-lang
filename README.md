@@ -30,23 +30,26 @@ fn main() {
 ```
 
 - **`soa[T; N]`** stores each field in its own array, but you still write `p.x`.
-- **`simd for`** uses vector instructions, **`parallel for`** uses all CPU cores, and they combine.
+- **`simd for`** uses vector instructions, **`parallel for`** uses all CPU cores, and they combine. **`gpu for`** runs
+  the same loop on an NVIDIA graphics card.
 - **Borrow checking** proves that two mutable references never overlap. LLVM gets to know that, which is what makes the
   rest fast. It also makes data races a compile error.
 - **`comptime`** runs code inside the compiler and leaves only the result in the program.
 
 ## Getting started
 
-Apex runs on 64-bit Windows and needs:
+Apex runs on 64-bit Windows and Linux with an x86 processor, and needs:
 
 - [Rust](https://rustup.rs), to build the compiler
-- Clang: `winget install LLVM.LLVM`
-- Visual Studio Build Tools with the Windows SDK, for the linker and the C library
+- Clang: `winget install LLVM.LLVM` on Windows, `sudo apt install clang` on Debian and Ubuntu
+- On Windows also the Visual Studio Build Tools with the Windows SDK, for the linker and the C library
 
 ```text
 cargo build --release
-target\release\apex run benchmarks\particles_simd.apx
+target/release/apex run benchmarks/particles_simd.apx
 ```
+
+`gpu for` only needs NVIDIA's normal graphics driver, not CUDA. Programs that use it also run without a GPU.
 
 | Command | What it does |
 |---|---|
@@ -65,20 +68,30 @@ Programs are compiled with `-O3 -march=native`, so they are meant for the comput
 100,000 particles orbit a heavy mass for 2,000 steps: 200 million updates, each with a square root, a division, fused
 multiply-adds and a share in the total energy.
 
-| | C++ AoS | C++ hand-tuned SoA | Apex SIMD | Apex parallel + SIMD |
-|---|---:|---:|---:|---:|
-| Source in [`benchmarks`](benchmarks) | `particles_aos.cpp` | `particles_soa.cpp` | `particles_simd.apx` | `particles_parallel.apx` |
-| Cores used | 1 | 1 | 1 | 20 (8 fast, 12 slow) |
-| **Whole program**, median | 508.1 ms | 83.3 ms | 79.4 ms | 20.9 ms |
-| Million particles/s | 394 | 2402 | 2518 | 9571 |
-| Speedup over C++ AoS | 1.00x | 6.10x | 6.40x | 24.32x |
-| Speedup over C++ SoA | 0.16x | 1.00x | 1.05x | 3.98x |
-| **Without process startup** | 495.5 ms | 70.4 ms | 66.9 ms | 9.9 ms |
-| Million particles/s | 404 | 2843 | 2990 | 20111 |
-| Speedup over C++ AoS | 1.00x | 7.04x | 7.41x | 49.83x |
-| Speedup over C++ SoA | 0.14x | 1.00x | 1.05x | 7.07x |
+| | C++ AoS | C++ hand-tuned SoA | Apex SIMD | Apex parallel + SIMD | Apex GPU |
+|---|---:|---:|---:|---:|---:|
+| Source in [`benchmarks`](benchmarks) | `particles_aos.cpp` | `particles_soa.cpp` | `particles_simd.apx` | `particles_parallel.apx` | `particles_gpu.apx` |
+| Runs on | 1 core | 1 core | 1 core | 20 cores (8 fast, 12 slow) | graphics card |
+| **Whole program**, median | 502.3 ms | 81.6 ms | 78.6 ms | 21.0 ms | 90.4 ms |
+| Million particles/s | 398 | 2450 | 2543 | 9514 | 2214 |
+| Speedup over C++ AoS | 1.00x | 6.15x | 6.39x | 23.90x | 5.56x |
+| Speedup over C++ SoA | 0.16x | 1.00x | 1.04x | 3.88x | 0.90x |
+| **Without process startup** | 489.8 ms | 69.3 ms | 66.2 ms | 10.2 ms | 79.7 ms |
+| Million particles/s | 408 | 2887 | 3020 | 19694 | 2508 |
+| Speedup over C++ AoS | 1.00x | 7.07x | 7.40x | 48.23x | 6.14x |
+| Speedup over C++ SoA | 0.14x | 1.00x | 1.05x | 6.82x | 0.87x |
 
-Intel Core i7-14700F, Windows 11, Clang 23.1.7, median of 21 runs.
+Intel Core i7-14700F, NVIDIA GeForce RTX 5070, Windows 11, Clang 23.1.7, median of 21 runs.
+
+Nearly all of the GPU's time here is the driver starting up, which takes about 70 ms once per program. With **200,000
+steps** instead of 2,000, the picture is another one:
+
+| 200,000 steps | C++ AoS | C++ hand-tuned SoA | Apex SIMD | Apex parallel + SIMD | Apex GPU |
+|---|---:|---:|---:|---:|---:|
+| Without process startup | 49.7 s | 7.0 s | 6.8 s | 0.81 s | 0.15 s |
+| Speedup over C++ AoS | 1x | 7x | 7x | 61x | 333x |
+
+The first three ran once, the other two are the median of 5 runs.
 
 The hot loop of each version, as `apex bench` finds it in the assembly:
 
@@ -89,8 +102,8 @@ The hot loop of each version, as `apex bench` finds it in the assembly:
 | `vsqrtps` / `vdivps` | - | 1 / 1 | 1 / 1 | 1 / 1 |
 | `vfmadd` / `vfmsub` / `vfnmadd` (`ps`) | - | 8 / 1 / 3 | 8 / 1 / 3 | 8 / 1 / 3 |
 
-All four versions do the same math. `apex bench` only prints times if every particle ends up in exactly the same place
-in all of them. The energy may differ by up to 0.01%, because lanes and threads add up 32-bit floats in another order;
+All versions do the same math. `apex bench` only prints times if every particle ends up in exactly the same place
+in all of them. The energy may differ by up to 0.01%, because lanes, threads and GPUs add up 32-bit floats in another order;
 in this run it was 0.0015%.
 
 What this does and does not show:
@@ -99,11 +112,13 @@ What this does and does not show:
   within what changes from run to run. The gain is over the C++ most people write first: a `std::vector` of structs that
   moves every particle one step at a time. The tuned version needs separate aligned arrays, `__restrict`, a pragma and
   [batches](#simd-for) cut by hand. In Apex the plain loop is enough.
-- **The parallel version uses all cores against 1.** C++ with threads would gain from them too; that was not measured.
-- **Starting a process takes 11 to 13 ms on this PC**, more than half of the fastest version's time. That is why both
-  views are in the table. With 20,000 steps instead of 2,000, where startup hardly matters, the parallel version was 62
-  times as fast as the C++ AoS version and 8.3 times as fast as Apex on one core.
-- Single runs were up to 73% slower than the median, and where a hot loop happens to end up in memory can make a
+- **The parallel version uses all cores against 1, and the GPU version a graphics card.** C++ with threads or CUDA would
+  gain from them too; that was not measured.
+- **The GPU only pays off for long work.** On the 2,000 steps it was slower than one core with SIMD. The more there is
+  to compute for each element, the less its startup and the copying matter.
+- **Starting a process takes 11 to 13 ms on this PC**, about half of the fastest version's time. That is why both views
+  are in the first table.
+- Single runs were up to 86% slower than the median, and where a hot loop happens to end up in memory can make a
   difference of about 10%.
 
 ## The language
@@ -223,6 +238,53 @@ fn forces(bodies: &soa[Body], out: &mut soa[Body]) {
   a single fast core.
 - A parallel loop inside a function that was itself called from one runs on a single core.
 
+### `gpu for`
+
+Runs the loop on an NVIDIA graphics card, with up to a million threads at a time:
+
+```rust
+struct Pixel {
+    re: f32,
+    im: f32,
+    rounds: i32,
+}
+
+fn mandelbrot(pixels: &mut soa[Pixel]) {
+    gpu for p in pixels {
+        let mut x: f32 = 0.0;
+        let mut y: f32 = 0.0;
+        while p.rounds < 10000 && x * x + y * y < 4.0 {
+            let next = x * x - y * y + p.re;
+            y = 2.0 * x * y + p.im;
+            x = next;
+            p.rounds += 1;
+        }
+    }
+}
+
+fn main() {
+    let mut pixels = soa[Pixel; 1000000];
+    for i in 0..pixels.len {
+        pixels[i].re = (i % 1000) as f32 * 0.003 - 2.0;
+        pixels[i].im = (i / 1000) as f32 * 0.003 - 1.5;
+    }
+    mandelbrot(&mut pixels);
+    print(pixels[0].rounds, pixels[500600].rounds);
+}
+```
+
+- The rules are those of `parallel for`. In addition, neither the loop nor the functions it calls can use `print`, create
+  a `soa`, call themselves, or use `sin`, `cos`, `exp`, `ln`, `pow` or `%` on floats.
+- **Without a usable GPU, the loop runs as a `parallel for`**, and with `gpu simd for` as a `parallel simd for`. That
+  also happens inside another `parallel for`, when the data does not fit on the card, or when the driver gives up on the
+  loop, as it can on Windows after a few seconds.
+- Every pass gives exactly the same result as on the CPU, down to the last bit. Only sums of floats can differ in the
+  last digits, because they are added up in another order.
+- On the card, indexes are always checked, and a mistake ends the program with the usual message. When a `gpu simd for`
+  runs on the CPU instead, they are not, as in every `simd for`.
+- Each loop copies everything it uses to the card, and the fields it writes back. One loop with many rounds inside is
+  much faster than many short loops.
+
 ### `comptime`
 
 - `comptime let` is a constant: a number, a struct or a whole table. It can be used as the length of a `soa`.
@@ -292,7 +354,8 @@ Syntax errors are reported first. Types and borrows are only checked once there 
 
 ## Current limits
 
-- Windows only. The thread pool and the error output call Windows functions.
+- 64-bit x86 processors only. Tested on Windows 11, and on Debian 13 under WSL.
+- `gpu for` needs an NVIDIA card from 2016 or later, uses only the first one, and copies its data for every loop.
 - No strings, modules, generics, enums or arrays other than `soa`. A `soa` has a fixed length and only holds structs of
   numbers and `bool`s.
 - `parallel for` can only write at the loop's own index, so filling a matrix row by row is not possible yet.
@@ -308,6 +371,7 @@ Syntax errors are reported first. Types and borrows are only checked once there 
 | `src/sema.rs`, `src/ir.rs` | Type and borrow checking, to a typed tree |
 | `src/comptime.rs` | Interpreter for `comptime` |
 | `src/codegen.rs` | Typed tree to LLVM IR, and the runtime with the thread pool |
+| `src/runtime/` | The parts of the runtime for Windows, Linux and GPUs |
 | `src/main.rs`, `src/bench.rs` | Commands, running Clang, the benchmark |
 
 `cargo test` runs the unit tests, and builds and runs real programs with Clang, including every example on this page. It

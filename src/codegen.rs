@@ -5,14 +5,17 @@
 //!
 //! Every operation is defined: integers wrap, shift amounts wrap at the bit width, float-to-integer casts saturate,
 //! and a bad index or an integer division by zero stops the program. The one exception is an index inside `simd for`,
-//! which is not checked.
+//! which is not checked on the CPU.
 //!
 //! A `simd for` around another `for` runs in batches that fit in the cache, see `simd_loop`.
 //!
 //! A `parallel for` becomes a function that runs one chunk of the loop, called by the thread pool in
 //! `PARALLEL_RUNTIME`.
+//!
+//! A `gpu for` is written twice: as a `parallel for`, and as a kernel in a second module that `main.rs` has clang turn
+//! into PTX. While the program runs, `runtime/gpu.ll` decides which of the two is used.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
 
 use crate::ast::{BinaryOp, UnaryOp};
@@ -20,22 +23,15 @@ use crate::comptime::Value;
 use crate::diagnostics::{Span, position};
 use crate::ir::*;
 
-// shortcut: `apx.rt.fail` uses the Windows C runtime's stderr, swap in `dprintf(2, ...)` to build on Linux or macOS.
+/// What differs between operating systems. LLVM drops the parts that a program does not use.
+const SYSTEM: &str = if cfg!(windows) { include_str!("runtime/windows.ll") } else { include_str!("runtime/linux.ll") };
+
 // Functions are named `@apx.<name>`. The second dot keeps these helpers apart from any name a program can use.
 const RUNTIME: &str = r#"
-declare ptr @__acrt_iob_func(i32)
-declare i32 @fprintf(ptr, ptr, ...)
 declare i32 @printf(ptr, ...)
 declare void @exit(i32) noreturn
-declare void @Sleep(i32)
 declare noalias ptr @calloc(i64, i64)
 declare void @free(ptr)
-declare i32 @llvm.fptosi.sat.i32.f32(float)
-declare i32 @llvm.fptosi.sat.i32.f64(double)
-declare i64 @llvm.fptosi.sat.i64.f32(float)
-declare i64 @llvm.fptosi.sat.i64.f64(double)
-declare i64 @llvm.fptoui.sat.i64.f32(float)
-declare i64 @llvm.fptoui.sat.i64.f64(double)
 
 @apx.rt.true = private constant [5 x i8] c"true\00"
 @apx.rt.false = private constant [6 x i8] c"false\00"
@@ -49,11 +45,10 @@ define internal void @apx.rt.fail(ptr %message, i64 %a, i64 %b) cold noinline no
   %first = icmp eq i8 %failing, 0
   br i1 %first, label %report, label %wait
 wait:
-  call void @Sleep(i32 -1)
+  call void @apx.os.rest()
   br label %wait
 report:
-  %stderr = call ptr @__acrt_iob_func(i32 2)
-  call i32 (ptr, ptr, ...) @fprintf(ptr %stderr, ptr %message, i64 %a, i64 %b)
+  call void @apx.os.complain(ptr %message, i64 %a, i64 %b)
   call void @exit(i32 101)
   unreachable
 }
@@ -101,17 +96,8 @@ define internal void @apx.rt.free(ptr %buffer) noinline {
 /// There is a thread for every logical processor. On a CPU with fast and slow cores, the slow ones only join loops that
 /// take longer than about 50 microseconds. In `apex bench`, where a loop takes 10, letting them join from the start made
 /// the parallel version slower than a single fast core: chunks they had worked on had to move between caches.
-// shortcut: Windows only, and one processor group (64 logical processors), use pthreads or more groups when needed.
+// shortcut: only uses the first 64 logical processors, use wider masks when larger computers matter.
 const PARALLEL_RUNTIME: &str = r#"
-declare i32 @WaitOnAddress(ptr, ptr, i64, i32)
-declare void @WakeByAddressAll(ptr)
-declare void @WakeByAddressSingle(ptr)
-declare ptr @CreateThread(ptr, i64, ptr, ptr, i32, ptr)
-declare ptr @GetCurrentProcess()
-declare i32 @GetProcessAffinityMask(ptr, ptr, ptr)
-declare ptr @GetCurrentThread()
-declare i64 @SetThreadAffinityMask(ptr, i64)
-declare i32 @GetLogicalProcessorInformationEx(i32, ptr, ptr)
 declare i64 @llvm.ctpop.i64(i64)
 declare i64 @llvm.readcyclecounter()
 declare void @llvm.x86.sse2.pause()
@@ -158,7 +144,7 @@ publish:
   %bit = zext i1 %many to i64
   %generation = or i64 %later, %bit
   %swapped = atomicrmw xchg ptr @apx.rt.generation, i64 %generation seq_cst
-  call void @WakeByAddressAll(ptr @apx.rt.generation)
+  call void @apx.os.wake_all(ptr @apx.rt.generation)
   call void @apx.rt.work(i64 %generation, i64 0, i1 true)
   br label %check
 check:
@@ -221,7 +207,7 @@ remember:
   br i1 %fresh, label %call, label %skip
 call:
   %swapped = atomicrmw xchg ptr @apx.rt.called, i64 %generation seq_cst
-  call void @WakeByAddressAll(ptr @apx.rt.called)
+  call void @apx.os.wake_all(ptr @apx.rt.called)
   br label %skip
 skip:
   %done.next = phi i64 [ %done, %look ], [ %done, %try ], [ %done.more, %run ], [ %done.more, %clock ], [ %done.more, %remember ], [ %done.more, %call ]
@@ -236,7 +222,7 @@ count:
   %last = icmp eq i64 %after, %chunks
   br i1 %last, label %wake, label %end
 wake:
-  call void @WakeByAddressSingle(ptr @apx.rt.finished)
+  call void @apx.os.wake_one(ptr @apx.rt.finished)
   br label %end
 end:
   ret void
@@ -246,8 +232,6 @@ end:
 ; thread is slow, so this first watches the value for a moment.
 define internal void @apx.rt.wait(ptr %address, i64 %old) {
 entry:
-  %copy = alloca i64, align 8
-  store i64 %old, ptr %copy, align 8
   br label %watch
 watch:
   %round = phi i64 [ 0, %entry ], [ %round.next, %pause ]
@@ -260,7 +244,7 @@ pause:
   %again = icmp ult i64 %round.next, 2000
   br i1 %again, label %watch, label %sleep
 sleep:
-  %slept = call i32 @WaitOnAddress(ptr %address, ptr %copy, i64 8, i32 -1)
+  call void @apx.os.sleep(ptr %address, i64 %old)
   %then = load atomic i64, ptr %address acquire, align 8
   %woken = icmp ne i64 %then, %old
   br i1 %woken, label %end, label %sleep
@@ -294,13 +278,8 @@ define internal i32 @apx.rt.slow_worker(ptr %argument) {
 
 define internal void @apx.rt.start_threads() {
 entry:
-  %mask = alloca i64, align 8
-  %system = alloca i64, align 8
-  store i64 0, ptr %mask, align 8
-  %process = call ptr @GetCurrentProcess()
-  %known = call i32 @GetProcessAffinityMask(ptr %process, ptr %mask, ptr %system)
-  %allowed = load i64, ptr %mask, align 8
-  %fastest = call i64 @apx.rt.fast_processors()
+  %allowed = call i64 @apx.os.processors()
+  %fastest = call i64 @apx.os.fast_processors()
   %both = and i64 %allowed, %fastest
   %none = icmp eq i64 %both, 0
   %fast = select i1 %none, i64 %allowed, i64 %both
@@ -308,14 +287,13 @@ entry:
   %slow = and i64 %allowed, %others
   store i8 1, ptr @apx.rt.started
   ; The main thread is the first of the fast ones.
-  %main = call ptr @GetCurrentThread()
-  %moved = call i64 @SetThreadAffinityMask(ptr %main, i64 %fast)
+  call void @apx.os.stay(i64 %fast)
   call void @apx.rt.start(ptr @apx.rt.fast_worker, i64 1, i64 %fast)
   call void @apx.rt.start(ptr @apx.rt.slow_worker, i64 0, i64 %slow)
   ret void
 }
 
-; Starts a thread for each processor in `%mask`, except for the first `%from`. If Windows refuses, the others do the work.
+; Starts a thread for each processor in `%mask`, except for the first `%from`.
 define internal void @apx.rt.start(ptr %code, i64 %from, i64 %mask) {
 entry:
   %count = call i64 @llvm.ctpop.i64(i64 %mask)
@@ -328,50 +306,11 @@ create:
   %scaled = mul i64 %thread, 64
   %first = udiv i64 %scaled, %count
   %argument = inttoptr i64 %first to ptr
-  %handle = call ptr @CreateThread(ptr null, i64 0, ptr %code, ptr %argument, i32 0, ptr null)
-  %moved = call i64 @SetThreadAffinityMask(ptr %handle, i64 %mask)
+  call void @apx.os.thread(ptr %code, ptr %argument, i64 %mask)
   %thread.next = add i64 %thread, 1
   br label %next
 end:
   ret void
-}
-
-; Bit mask of the processors in the highest efficiency class, or 0 if Windows does not say.
-define internal i64 @apx.rt.fast_processors() {
-entry:
-  %buffer = alloca [16384 x i8], align 8
-  %size = alloca i32, align 4
-  store i32 16384, ptr %size, align 4
-  %ok = call i32 @GetLogicalProcessorInformationEx(i32 0, ptr %buffer, ptr %size)
-  %failed = icmp eq i32 %ok, 0
-  %written = load i32, ptr %size, align 4
-  %end = select i1 %failed, i32 0, i32 %written
-  br label %next
-next:
-  %at = phi i32 [ 0, %entry ], [ %at.next, %core ]
-  %best = phi i8 [ 0, %entry ], [ %best.next, %core ]
-  %mask = phi i64 [ 0, %entry ], [ %mask.next, %core ]
-  %more = icmp ult i32 %at, %end
-  br i1 %more, label %core, label %done
-core:
-  ; One SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX for each core: size at 4, efficiency class at 9, processors at 32.
-  %info = getelementptr inbounds i8, ptr %buffer, i32 %at
-  %info.size = getelementptr inbounds i8, ptr %info, i32 4
-  %info.class = getelementptr inbounds i8, ptr %info, i32 9
-  %info.mask = getelementptr inbounds i8, ptr %info, i32 32
-  %bytes = load i32, ptr %info.size, align 4
-  %class = load i8, ptr %info.class, align 1
-  %processors = load i64, ptr %info.mask, align 8
-  %better = icmp ugt i8 %class, %best
-  %same = icmp eq i8 %class, %best
-  %joined = or i64 %mask, %processors
-  %kept = select i1 %same, i64 %joined, i64 %mask
-  %mask.next = select i1 %better, i64 %processors, i64 %kept
-  %best.next = select i1 %better, i8 %class, i8 %best
-  %at.next = add i32 %at, %bytes
-  br label %next
-done:
-  ret i64 %mask
 }
 
 ; First and last (excluded) pass of one of the `%chunks` chunks of `%len` passes. In long loops and in those with 256
@@ -400,41 +339,74 @@ define internal { i64, i64 } @apx.rt.chunk(i64 %len, i64 %chunk, i64 %chunks) al
 }
 "#;
 
+/// Most threads that a `gpu for` starts, a multiple of 256. With more passes than this, each thread runs several. Keeps
+/// GPUs full, and the results of a reduction small.
+const GPU_THREADS: usize = 1 << 20;
+
+/// The functions of the NVIDIA driver that `runtime/gpu.ll` uses. The numbers belong to the names, for versions.
+const CUDA: [&str; 13] = [
+    "cuInit",
+    "cuDeviceGet",
+    "cuDevicePrimaryCtxRetain",
+    "cuCtxSetCurrent",
+    "cuModuleLoadData",
+    "cuModuleGetFunction",
+    "cuModuleGetGlobal_v2",
+    "cuMemAlloc_v2",
+    "cuMemFree_v2",
+    "cuMemcpyHtoD_v2",
+    "cuMemcpyDtoH_v2",
+    "cuLaunchKernel",
+    "cuCtxSynchronize",
+];
+
 const METADATA: &str = r#"
-!llvm.linker.options = !{!0}
-!0 = !{!"/DEFAULTLIB:legacy_stdio_definitions.lib", !"/DEFAULTLIB:synchronization.lib"}
 !1 = !{!"llvm.loop.vectorize.enable", i1 true}
 "#;
 
+/// A program as LLVM IR.
+pub struct Code {
+    /// Complete, unless there is something for the GPU: then `embed` has to add that.
+    pub host: String,
+    /// The `gpu for` loops, to be compiled to PTX.
+    pub gpu: Option<String>,
+}
+
+impl Code {
+    /// The whole program, given the compiled `gpu` part.
+    pub fn embed(self, ptx: &str) -> String {
+        format!("{}{}", self.host, text_constant("@apx.gpu.code", ptx))
+    }
+}
+
 /// `path` and `src` are only used for the locations in runtime error messages.
-pub fn generate(module: &TypedModule, path: &str, src: &str) -> String {
-    let mut output = Output {
-        path,
-        src,
-        texts: String::new(),
-        next_text: 0,
-        functions: String::new(),
-        next_parallel: 0,
-        loops: String::new(),
-        next_loop: 2,
-    };
+pub fn generate(module: &TypedModule, path: &str, src: &str) -> Code {
+    let mut output = Output::new(path, src, false);
     // A function that returns a `soa` only ever runs inside the compiler.
     for f in module.functions.iter().filter(|f| !matches!(f.ret.base, Base::Soa { .. })) {
         Writer::new(module, f, &mut output).function();
     }
+    let mut gpu = output.gpu.take();
+    if let Some(gpu) = &mut gpu {
+        // What the loops call, and what that calls. Before `gpu_tables`, which needs all error messages.
+        let mut done = BTreeSet::new();
+        while let Some(id) = gpu.called.pop() {
+            if done.insert(id) {
+                Writer::new(module, &module.functions[id], gpu).function();
+            }
+        }
+    }
 
     let mut out = format!("; Generated by apex from {path}\n\n");
-    for s in &module.structs {
-        let fields: Vec<_> = s.fields.iter().map(|f| memory_type(module, f.ty)).collect();
-        out += &format!("%{} = type {{ {} }}\n", s.name, fields.join(", "));
-    }
-    for (id, constant) in module.constants.iter().enumerate() {
-        constant_data(module, id, constant, &mut out);
-    }
+    declarations(module, &mut out);
+    out += SYSTEM;
     out += RUNTIME;
-    out += &math_declarations();
     if output.next_parallel > 0 {
         out += PARALLEL_RUNTIME;
+    }
+    if let Some(gpu) = &gpu {
+        out += include_str!("runtime/gpu.ll");
+        gpu_tables(gpu, &mut out);
     }
     out += &output.texts;
     out += &output.functions;
@@ -447,7 +419,114 @@ pub fn generate(module: &TypedModule, path: &str, src: &str) -> String {
     }
     out += METADATA;
     out += &output.loops;
-    out
+    Code { host: out, gpu: gpu.map(|gpu| device_module(module, &gpu)) }
+}
+
+/// The types, constants and LLVM functions that generated code uses, on the CPU as well as on the GPU.
+fn declarations(module: &TypedModule, out: &mut String) {
+    for s in &module.structs {
+        let fields: Vec<_> = s.fields.iter().map(|f| memory_type(module, f.ty)).collect();
+        *out += &format!("%{} = type {{ {} }}\n", s.name, fields.join(", "));
+    }
+    for (id, constant) in module.constants.iter().enumerate() {
+        constant_data(module, id, constant, out);
+    }
+    *out += &math_declarations();
+}
+
+/// The module for the GPU, with all kernels.
+fn device_module(module: &TypedModule, gpu: &Output) -> String {
+    let mut out = String::new();
+    declarations(module, &mut out);
+    out + include_str!("runtime/device.ll") + &gpu.functions
+}
+
+/// What `runtime/gpu.ll` leaves open: the driver's functions, the error messages, and adding up reductions.
+fn gpu_tables(gpu: &Output, out: &mut String) {
+    let mut tables = [String::new(), String::new()];
+    for name in CUDA {
+        *out += &text_constant(&format!("@apx.cuda.name.{name}"), name);
+        writeln!(out, "@apx.cuda.{name} = internal global ptr null").unwrap();
+        for (table, kind) in tables.iter_mut().zip(["name.", ""]) {
+            write!(table, "{}ptr @apx.cuda.{kind}{name}", if table.is_empty() { "" } else { ", " }).unwrap();
+        }
+    }
+    for (table, name) in tables.iter().zip(["names", "slots"]) {
+        writeln!(out, "@apx.cuda.{name} = private constant [{} x ptr] [{table}]", CUDA.len()).unwrap();
+    }
+    *out += &text_constant("@apx.gpu.report.name", "apx_report");
+    *out += &gpu.texts;
+    let messages: Vec<_> = (0..gpu.next_text).map(|i| format!("ptr @apx.gpu.text.{i}")).collect();
+    writeln!(out, "@apx.gpu.messages = private constant [{} x ptr] [{}]", messages.len(), messages.join(", ")).unwrap();
+    for (ty, float) in [("i32", ""), ("i64", ""), ("float", "f"), ("double", "f")] {
+        for (op, neutral) in [("add", ["0", "-0.0"]), ("mul", ["1", "1.0"])] {
+            let neutral = neutral[float.len()];
+            // In pairs, then pairs of pairs: always the same order, and more exact than one after the other.
+            write!(
+                out,
+                "
+define internal {ty} @apx.gpu.{op}.{ty}(ptr %values, i64 %count) {{
+entry:
+  %none = icmp eq i64 %count, 0
+  br i1 %none, label %empty, label %round
+empty:
+  ret {ty} {neutral}
+round:
+  %left = phi i64 [ %count, %entry ], [ %half, %carry ]
+  %single = icmp eq i64 %left, 1
+  br i1 %single, label %end, label %pairs
+pairs:
+  %up = add i64 %left, 1
+  %half = lshr i64 %up, 1
+  %whole = lshr i64 %left, 1
+  br label %pair
+pair:
+  %i = phi i64 [ 0, %pairs ], [ %i.next, %pair ]
+  %first = shl i64 %i, 1
+  %second = or i64 %first, 1
+  %a.at = getelementptr inbounds {ty}, ptr %values, i64 %first
+  %b.at = getelementptr inbounds {ty}, ptr %values, i64 %second
+  %a = load {ty}, ptr %a.at
+  %b = load {ty}, ptr %b.at
+  %both = {float}{op} {ty} %a, %b
+  %to = getelementptr inbounds {ty}, ptr %values, i64 %i
+  store {ty} %both, ptr %to
+  %i.next = add i64 %i, 1
+  %more = icmp ult i64 %i.next, %whole
+  br i1 %more, label %pair, label %odd
+odd:
+  %even = icmp eq i64 %whole, %half
+  br i1 %even, label %carry, label %move
+move:
+  %last.index = add i64 %left, -1
+  %last.at = getelementptr inbounds {ty}, ptr %values, i64 %last.index
+  %last = load {ty}, ptr %last.at
+  %last.to = getelementptr inbounds {ty}, ptr %values, i64 %whole
+  store {ty} %last, ptr %last.to
+  br label %carry
+carry:
+  br label %round
+end:
+  %result = load {ty}, ptr %values
+  ret {ty} %result
+}}
+"
+            )
+            .unwrap();
+        }
+    }
+}
+
+/// A constant that ends in a zero byte, as C and the NVIDIA driver expect it.
+fn text_constant(name: &str, text: &str) -> String {
+    let mut escaped = String::new();
+    for b in text.bytes() {
+        match b {
+            b' '..=b'~' if b != b'"' && b != b'\\' => escaped.push(b as char),
+            _ => write!(escaped, "\\{b:02X}").unwrap(),
+        }
+    }
+    format!("{name} = private constant [{} x i8] c\"{escaped}\\00\"\n", text.len() + 1)
 }
 
 /// LLVM's name for a math function on `ty`, without the type at the end.
@@ -483,6 +562,9 @@ fn math_declarations() -> String {
             writeln!(out, "declare {ty} @llvm.{name}.{bits}({ty}, {ty})").unwrap();
         }
         writeln!(out, "declare {ty} @llvm.fma.{bits}({ty}, {ty}, {ty})").unwrap();
+        for (kind, int) in [("si", "i32"), ("si", "i64"), ("ui", "i64")] {
+            writeln!(out, "declare {int} @llvm.fpto{kind}.sat.{int}.{bits}({ty})").unwrap();
+        }
     }
     for ty in ["i32", "i64"] {
         for name in ["smin", "smax", "umin", "umax"] {
@@ -564,8 +646,14 @@ fn align(module: &TypedModule, ty: Ty) -> u64 {
     }
 }
 
-/// What all functions add to.
+/// What all functions of a module add to.
 struct Output<'m> {
+    /// This is the module for the GPU.
+    device: bool,
+    /// Belongs to the module for the CPU, once there is a `gpu for`.
+    gpu: Option<Box<Output<'m>>>,
+    /// Functions that the GPU needs a version of. May contain duplicates.
+    called: Vec<FunctionId>,
     path: &'m str,
     src: &'m str,
     /// Messages and formats for `printf`, as global constants.
@@ -578,7 +666,23 @@ struct Output<'m> {
     next_loop: usize,
 }
 
-impl Output<'_> {
+impl<'m> Output<'m> {
+    fn new(path: &'m str, src: &'m str, device: bool) -> Self {
+        Output {
+            device,
+            gpu: None,
+            called: Vec::new(),
+            path,
+            src,
+            texts: String::new(),
+            next_text: 0,
+            functions: String::new(),
+            next_parallel: 0,
+            loops: String::new(),
+            next_loop: 2,
+        }
+    }
+
     /// `message` is a `printf` format that may use two integers. Returns the constant's name.
     fn error(&mut self, message: &str, span: Span) -> String {
         let (line, col) = position(self.src, span.start);
@@ -586,17 +690,10 @@ impl Output<'_> {
     }
 
     fn text(&mut self, text: &str) -> String {
-        let mut escaped = String::new();
-        for b in text.bytes() {
-            match b {
-                b' '..=b'~' if b != b'"' && b != b'\\' => escaped.push(b as char),
-                _ => write!(escaped, "\\{b:02X}").unwrap(),
-            }
-        }
-        let name = format!("@apx.text.{}", self.next_text);
+        // The texts of the GPU are needed on the CPU, which prints them.
+        let name = format!("@apx.{}text.{}", if self.device { "gpu." } else { "" }, self.next_text);
         self.next_text += 1;
-        let size = text.len() + 1;
-        writeln!(self.texts, "{name} = private constant [{size} x i8] c\"{escaped}\\00\"").unwrap();
+        self.texts += &text_constant(&name, text);
         name
     }
 }
@@ -640,6 +737,8 @@ struct Writer<'w, 'm> {
     buffers: usize,
     jumps: Vec<Jump>,
     in_simd: bool,
+    /// Columns that this function assigns to, by local and field.
+    written: BTreeSet<(LocalId, usize)>,
 }
 
 impl<'w, 'm> Writer<'w, 'm> {
@@ -658,6 +757,7 @@ impl<'w, 'm> Writer<'w, 'm> {
             buffers: 0,
             jumps: Vec::new(),
             in_simd: false,
+            written: BTreeSet::new(),
         }
     }
 
@@ -702,8 +802,11 @@ impl<'w, 'm> Writer<'w, 'm> {
         let (good, bad) = (self.new_label("check.ok"), self.new_label("check.fail"));
         self.branch(ok, &good, &bad);
         self.start_block(bad);
-        let message = self.output.error(message, span);
-        self.line(&format!("call void @apx.rt.fail(ptr {message}, i64 {}, i64 {})", args[0], args[1]));
+        let name = self.output.error(message, span);
+        // The GPU cannot print, so it hands over the number of the message.
+        let message =
+            if self.output.device { format!("i64 {}", self.output.next_text - 1) } else { format!("ptr {name}") };
+        self.line(&format!("call void @apx.rt.fail({message}, i64 {}, i64 {})", args[0], args[1]));
         self.line("unreachable");
         self.start_block(good);
     }
@@ -736,7 +839,8 @@ impl<'w, 'm> Writer<'w, 'm> {
         }
         let (kind, name) = (if f.comptime { "comptime fn" } else { "fn" }, f.name);
         let ret = self.value_type(f.ret);
-        self.finish(&format!("; {kind} {name}\ndefine {ret} @apx.{name}({})", params.join(", ")));
+        let scope = if self.output.device { "internal " } else { "" };
+        self.finish(&format!("; {kind} {name}\ndefine {scope}{ret} @apx.{name}({})", params.join(", ")));
     }
 
     fn finish(self, header: &str) {
@@ -882,9 +986,12 @@ impl<'w, 'm> Writer<'w, 'm> {
                 self.jump(&test);
                 self.start_block(end);
             }
-            TypedStmt::For { index, start, end, body, simd, reductions, parallel } => {
+            TypedStmt::For { index, start, end, body, simd, reductions, parallel, gpu } => {
                 let range = [self.expr(start), self.expr(end)];
+                // Every pass on a GPU is a thread of its own, so there are no vectors to fill.
+                let simd = &(*simd && !self.output.device);
                 match parallel {
+                    Some(captures) if *gpu => self.gpu_loop(*index, &range, body, *simd, reductions, captures),
                     Some(captures) => self.parallel_loop(*index, &range, body, *simd, reductions, captures),
                     None if *simd => self.simd_loop(*index, &range, body, reductions),
                     None => self.counted_loop(*index, &range, None, |w| w.stmts(body)),
@@ -947,8 +1054,12 @@ impl<'w, 'm> Writer<'w, 'm> {
         if reduction && value.ty.is_float() {
             flags = "reassoc contract ";
         }
+        if let Some(Step::Column { field, .. }) = target.path.last() {
+            self.written.insert((target.root, *field));
+        }
         if let Some(Step::Element(index)) = target.path.last() {
             let (columns, index) = self.element(target, index);
+            self.written.extend((0..columns.len()).map(|field| (target.root, field)));
             let Base::Struct(id) = target.ty.base else { unreachable!() };
             for (field, column) in columns.iter().enumerate() {
                 let ty = self.field_type(id, field);
@@ -1131,11 +1242,7 @@ impl<'w, 'm> Writer<'w, 'm> {
             let ty = f.locals[r.local].ty;
             chunk.store(&slot, ty, neutral(r.op, ty));
         }
-        let less = if index_ty == Ty::USIZE { "ult" } else { "slt" };
-        let any = chunk.value(&format!("icmp {less} {index_type} %range.start, %range.stop"));
-        let [first, last] = ["%range.start", "%range.stop"].map(|n| chunk.cast(n, index_ty, Ty::value(Base::I64)));
-        let distance = chunk.value(&format!("sub i64 {last}, {first}"));
-        let len = chunk.value(&format!("select i1 {any}, i64 {distance}, i64 0"));
+        let (first, len) = chunk.passes(index_ty, ["%range.start", "%range.stop"]);
         let range = chunk.value(&format!("call {{ i64, i64 }} @apx.rt.chunk(i64 {len}, i64 %chunk, i64 {chunks})"));
         let range = [0, 1].map(|end| {
             let offset = chunk.value(&format!("extractvalue {{ i64, i64 }} {range}, {end}"));
@@ -1183,6 +1290,194 @@ impl<'w, 'm> Writer<'w, 'm> {
         }
         self.line(&format!("call void @apx.rt.parallel(ptr {name}.entry, ptr {context}, i64 {chunks})"));
         self.combine(reductions, &results, chunks);
+    }
+
+    /// First index of a range as `i64`, and how many passes it takes.
+    fn passes(&mut self, ty: Ty, [start, stop]: [&str; 2]) -> (String, String) {
+        let less = if ty == Ty::USIZE { "ult" } else { "slt" };
+        let any = self.value(&format!("icmp {less} {} {start}, {stop}", self.value_type(ty)));
+        let [first, last] = [start, stop].map(|n| self.cast(n, ty, Ty::value(Base::I64)));
+        let distance = self.value(&format!("sub i64 {last}, {first}"));
+        let len = self.value(&format!("select i1 {any}, i64 {distance}, i64 0"));
+        (first, len)
+    }
+
+    /// Runs the loop on the GPU, or as a `parallel for` if that is not possible.
+    fn gpu_loop(
+        &mut self,
+        index: LocalId,
+        range: &[String; 2],
+        body: &[TypedStmt],
+        simd: bool,
+        reductions: &[Reduction],
+        captures: &[LocalId],
+    ) {
+        let f = self.function;
+        let used: Vec<_> = captures.iter().copied().filter(|id| reductions.iter().all(|r| r.local != *id)).collect();
+        let (id, written) = self.kernel(index, body, reductions, &used);
+
+        // Numbers are arguments of the kernel. Everything else is copied, and the kernel gets the address of the copy.
+        let index_ty = f.locals[index].ty;
+        let (first, passes) = self.passes(index_ty, [&range[0], &range[1]]);
+        let (mut items, mut args) = (Vec::new(), Vec::new());
+        let copied = |items: &mut Vec<[String; 3]>, args: &mut Vec<_>, host: String, size: String, kind: usize| {
+            items.push([host, size, kind.to_string()]);
+            args.push(Err(items.len() - 1));
+        };
+        for id in used {
+            let ty = f.locals[id].ty;
+            match self.slot(id) {
+                Slot::Columns { columns, len } => {
+                    let Base::Soa { element, .. } = ty.base else { unreachable!("only a `soa` has columns") };
+                    for (field, column) in columns.into_iter().enumerate() {
+                        let size = align(self.module, self.field_type(element, field));
+                        let size = self.value(&format!("mul i64 {len}, {size}"));
+                        copied(&mut items, &mut args, column, size, if written.contains(&(id, field)) { 3 } else { 1 });
+                    }
+                    args.push(Ok(("i64".to_string(), len)));
+                }
+                Slot::Stack(slot) if ty.is_numeric() => {
+                    args.push(Ok((self.value_type(ty), self.load(&slot, ty))));
+                }
+                Slot::Stack(address) | Slot::Pointer(address) => {
+                    let ty = self.memory_type(Ty::value(ty.base));
+                    let size = format!("ptrtoint (ptr getelementptr ({ty}, ptr null, i64 1) to i64)");
+                    copied(&mut items, &mut args, address, size, 1);
+                }
+            }
+        }
+        let few = self.value(&format!("icmp ult i64 {passes}, {GPU_THREADS}"));
+        let threads = self.value(&format!("select i1 {few}, i64 {passes}, i64 {GPU_THREADS}"));
+        args.extend([Ok(("i64".into(), first)), Ok(("i64".into(), passes))]);
+        let mut results = Vec::new();
+        for r in reductions {
+            let size = align(self.module, f.locals[r.local].ty);
+            let size = self.value(&format!("mul i64 {threads}, {size}"));
+            let result = self.value(&format!("call ptr @apx.rt.alloc(i64 {size}, i64 0)"));
+            results.push(result.clone());
+            copied(&mut items, &mut args, result, size, 2);
+        }
+
+        let (items_at, args_at) = (format!("%gpu.{id}.items"), format!("%gpu.{id}.args"));
+        self.alloca(&items_at, &format!("[{} x %apx.gpu.Item]", items.len()), 8);
+        self.alloca(&args_at, &format!("[{} x ptr]", args.len()), 8);
+        let item = |i: usize, part: usize| {
+            format!("getelementptr inbounds %apx.gpu.Item, ptr {items_at}, i64 {i}, i32 {part}")
+        };
+        for (i, values) in items.iter().enumerate() {
+            for (part, value) in values.iter().enumerate() {
+                let at = self.value(&item(i, part));
+                self.line(&format!("store {} {value}, ptr {at}", if part == 0 { "ptr" } else { "i64" }));
+            }
+        }
+        for (i, arg) in args.iter().enumerate() {
+            let address = match arg {
+                Err(copy) => self.value(&item(*copy, 3)),
+                Ok((ty, value)) => {
+                    let slot = format!("%gpu.{id}.arg.{i}");
+                    self.alloca(&slot, ty, 8);
+                    self.line(&format!("store {ty} {value}, ptr {slot}"));
+                    slot
+                }
+            };
+            let at = self.value(&format!("getelementptr inbounds ptr, ptr {args_at}, i64 {i}"));
+            self.line(&format!("store ptr {address}, ptr {at}"));
+        }
+        let ran = self.value(&format!(
+            "call i1 @apx.gpu.run(ptr @apx.gpu.name.{id}, ptr {items_at}, i64 {}, ptr {args_at}, i64 {threads})",
+            items.len()
+        ));
+        let [done, instead, end] = ["gpu.done", "gpu.instead", "gpu.end"].map(|name| self.new_label(name));
+        self.branch(&ran, &done, &instead);
+        self.start_block(done);
+        for (r, results) in reductions.iter().zip(&results) {
+            let (slot, ty) = self.reduction(r);
+            let (name, op) = (self.value_type(ty), if r.op == BinaryOp::Mul { "mul" } else { "add" });
+            let part = self.value(&format!("call {name} @apx.gpu.{op}.{name}(ptr {results}, i64 {threads})"));
+            let total = self.load(&slot, ty);
+            let total = self.binary(r.op, ty, &total, &part, "", Span { start: 0, end: 0 });
+            self.store(&slot, ty, &total);
+        }
+        self.jump(&end);
+        self.start_block(instead);
+        self.parallel_loop(index, range, body, simd, reductions, captures);
+        self.jump(&end);
+        self.start_block(end);
+        for result in results {
+            self.line(&format!("call void @apx.rt.free(ptr {result})"));
+        }
+    }
+
+    /// Writes the GPU's version of a loop, which every thread runs. Returns its number and the columns it writes.
+    fn kernel(
+        &mut self,
+        index: LocalId,
+        body: &[TypedStmt],
+        reductions: &[Reduction],
+        used: &[LocalId],
+    ) -> (usize, BTreeSet<(LocalId, usize)>) {
+        let f = self.function;
+        let (path, src) = (self.output.path, self.output.src);
+        let device = self.output.gpu.get_or_insert_with(|| Box::new(Output::new(path, src, true)));
+        let id = device.next_parallel;
+        device.next_parallel += 1;
+
+        let mut kernel = Writer::new(self.module, f, device);
+        let mut params = Vec::new();
+        for &id in used {
+            let ty = f.locals[id].ty;
+            if ty.by == By::Value && !matches!(ty.base, Base::Soa { .. }) && !ty.is_numeric() {
+                let name = kernel.local_name(id);
+                params.push(format!("ptr noalias {name}"));
+                kernel.slots.insert(id, Slot::Stack(name));
+            } else {
+                params.extend(kernel.param(id, " noalias"));
+            }
+        }
+        params.extend(["i64 %range.first".into(), "i64 %range.passes".into()]);
+        for r in reductions {
+            params.push(format!("ptr noalias %results.{}", r.local));
+            let slot = kernel.stack_slot(r.local);
+            let ty = f.locals[r.local].ty;
+            kernel.store(&slot, ty, neutral(r.op, ty));
+        }
+        // Threads come in blocks of 256, so the last ones may have nothing to do.
+        let i64_ty = Ty::value(Base::I64);
+        let thread = kernel.value("call i64 @apx.rt.thread()");
+        let any = kernel.value(&format!("icmp ult i64 {thread}, %range.passes"));
+        kernel.alloca("%pass.at", "i64", 8);
+        kernel.store("%pass.at", i64_ty, &thread);
+        let [run, done, end] = ["run", "done", "end"].map(|name| kernel.new_label(name));
+        kernel.branch(&any, &run, &end);
+        kernel.start_block(run.clone());
+        // Neighbouring threads run neighbouring passes, which is how GPUs like to read memory.
+        let pass = kernel.load("%pass.at", i64_ty);
+        let next = kernel.value(&format!("add i64 {pass}, {GPU_THREADS}"));
+        kernel.store("%pass.at", i64_ty, &next);
+        let at = kernel.value(&format!("add i64 %range.first, {pass}"));
+        let ty = f.locals[index].ty;
+        let at = kernel.cast(&at, i64_ty, ty);
+        let after = kernel.value(&format!("add {} {at}, 1", kernel.value_type(ty)));
+        // A loop of a single pass, for `continue`.
+        kernel.counted_loop(index, &[at, after], None, |w| w.stmts(body));
+        let more = kernel.value(&format!("icmp ult i64 {next}, %range.passes"));
+        kernel.branch(&more, &run, &done);
+        kernel.start_block(done);
+        for r in reductions {
+            let (slot, ty) = kernel.reduction(r);
+            let value = kernel.load(&slot, ty);
+            let name = kernel.value_type(ty);
+            let to = kernel.value(&format!("getelementptr inbounds {name}, ptr %results.{}, i64 {thread}", r.local));
+            kernel.store(&to, ty, &value);
+        }
+        kernel.jump(&end);
+        kernel.start_block(end);
+        kernel.line("ret void");
+        let written = std::mem::take(&mut kernel.written);
+        // PTX allows no dots in names.
+        kernel.finish(&format!("; gpu for in {}\ndefine ptx_kernel void @apx_gpu_{id}({})", f.name, params.join(", ")));
+        self.output.texts += &text_constant(&format!("@apx.gpu.name.{id}"), &format!("apx_gpu_{id}"));
+        (id, written)
     }
 
     /// Adds up what the chunks of a parallel loop found, always in the same order.
@@ -1394,6 +1689,9 @@ impl<'w, 'm> Writer<'w, 'm> {
 
     fn call(&mut self, id: FunctionId, args: &[TypedExpr]) -> String {
         let callee = &self.module.functions[id];
+        if self.output.device {
+            self.output.called.push(id);
+        }
         let mut operands = Vec::new();
         for arg in args {
             match (&arg.kind, arg.ty.base) {

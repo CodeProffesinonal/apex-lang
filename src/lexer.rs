@@ -5,7 +5,7 @@ use crate::diagnostics::{Diagnostic, Span};
 pub enum TokenKind {
     Ident, Int, Float,
     // Keywords
-    Fn, Struct, Soa, Let, Mut, If, Else, While, For, In, Simd, Parallel, Break, Continue, Comptime, Return, As, True, False,
+    Fn, Struct, Soa, Let, Mut, If, Else, While, For, In, Simd, Parallel, Gpu, Break, Continue, Comptime, Return, As, True, False,
     // Primitive types
     I32, I64, Usize, F32, F64, Bool,
     // Operators
@@ -94,6 +94,7 @@ fn word_kind(word: &str) -> TokenKind {
         "in" => In,
         "simd" => Simd,
         "parallel" => Parallel,
+        "gpu" => Gpu,
         "break" => Break,
         "continue" => Continue,
         "comptime" => Comptime,

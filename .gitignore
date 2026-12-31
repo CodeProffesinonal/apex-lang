@@ -3,6 +3,7 @@
 *.obj
 *.o
 *.ll
+!/src/runtime/*.ll
 *.s
 *.pdb
 *.ilk

@@ -45,7 +45,10 @@ fn run() -> ExitCode {
     let src = file.strip_prefix('\u{feff}').unwrap_or(&file);
 
     let llvm = match compile(command, path, src) {
-        Ok(Some(llvm)) => llvm,
+        Ok(Some(code)) => match embed_gpu(code) {
+            Ok(llvm) => llvm,
+            failed => return finish(failed.map(drop)),
+        },
         Ok(None) => return ExitCode::SUCCESS,
         Err(errors) => {
             for e in errors {
@@ -70,8 +73,8 @@ fn finish(result: Result<()>) -> ExitCode {
     ExitCode::FAILURE
 }
 
-/// Returns LLVM IR, or nothing when `command` stops at an earlier stage.
-fn compile(command: &str, path: &str, src: &str) -> std::result::Result<Option<String>, Vec<Diagnostic>> {
+/// Returns the generated code, or nothing when `command` stops at an earlier stage.
+fn compile(command: &str, path: &str, src: &str) -> std::result::Result<Option<codegen::Code>, Vec<Diagnostic>> {
     let tokens = lexer::lex(src)?;
     if command == "tokens" {
         for t in tokens {
@@ -100,25 +103,48 @@ fn build_native(llvm: &str, out: &str) -> Result<()> {
     clang("clang", "ir", llvm, out, out.ends_with(".s"))
 }
 
+/// The whole program as LLVM IR. Compiles what is meant for the GPU, and puts the result into the rest.
+fn embed_gpu(mut code: codegen::Code) -> Result<String> {
+    let Some(gpu) = code.gpu.take() else { return Ok(code.host) };
+    // The driver compiles PTX again for the card at hand. `sm_60` cards came out in 2016, and all later ones can run it.
+    let target = ["--target=nvptx64-nvidia-cuda", "-march=sm_60", "-S", "-x", "ir", "-", "-o", "-"];
+    let ptx = run_clang("clang", &target, &gpu)?;
+    Ok(code.embed(&String::from_utf8_lossy(&ptx)))
+}
+
 /// Compiles `source` for this CPU, to a program or to assembly.
 fn clang(program: &str, language: &str, source: &str, out: &str, assembly: bool) -> Result<()> {
-    let kind = if assembly { &["-S"][..] } else { &[] };
+    let mut args = vec!["-march=native", "-x", language, "-", "-o", out];
+    match assembly {
+        true => args.push("-S"),
+        // Windows finds its libraries by itself.
+        false if cfg!(windows) => {}
+        false => args.extend(["-lm", "-lpthread", "-ldl"]),
+    }
+    // Only `emit-asm` without a file prints anything.
+    std::io::stdout().write_all(&run_clang(program, &args, source)?)
+}
+
+/// Returns what clang writes to standard output.
+fn run_clang(program: &str, args: &[&str], source: &str) -> Result<Vec<u8>> {
     // LLVM's Windows installer does not add itself to PATH.
     for path in [program.to_string(), format!(r"C:\Program Files\LLVM\bin\{program}.exe")] {
         let mut command = Command::new(path);
-        command.args(["-O3", "-march=native", "-Wno-override-module", "-x", language, "-", "-o", out]).args(kind);
-        let mut child = match command.stdin(Stdio::piped()).spawn() {
+        command.args(["-O3", "-Wno-override-module"]).args(args);
+        let mut child = match command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn() {
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
             child => child?,
         };
         // Closes the pipe when done. If clang quits early, its own message says more than a broken pipe would.
         let written = child.stdin.take().expect("stdin is piped").write_all(source.as_bytes());
-        if !child.wait()?.success() {
+        let output = child.wait_with_output()?;
+        if !output.status.success() {
             return Err(Error::other(format!("{program} could not compile the generated code")));
         }
-        return written;
+        return written.map(|()| output.stdout);
     }
-    Err(Error::other("cannot find clang; install it with `winget install LLVM.LLVM`"))
+    let install = if cfg!(windows) { "winget install LLVM.LLVM" } else { "sudo apt install clang" };
+    Err(Error::other(format!("cannot find clang; install it with `{install}`")))
 }
 
 /// Builds to a temporary file, runs it and exits with its exit code.

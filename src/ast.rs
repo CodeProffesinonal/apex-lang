@@ -107,6 +107,8 @@ pub enum StmtKind<'src> {
         body: Block<'src>,
     },
     For {
+        /// Then `parallel` is set as well: the same rules apply.
+        gpu: bool,
         parallel: bool,
         simd: bool,
         var: Name<'src>,

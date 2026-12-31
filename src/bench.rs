@@ -1,4 +1,4 @@
-//! `apex bench`: times two C++ and two Apex versions of one simulation and compares their hot loops.
+//! `apex bench`: times two C++ and up to three Apex versions of one simulation and compares their hot loops.
 
 use std::collections::BTreeSet;
 use std::io::{Error, Result};
@@ -14,15 +14,17 @@ const ROUNDS: usize = 21;
 /// so the last digits differ. The particles themselves must end up in exactly the same place.
 const TOLERANCE: f64 = 1e-4;
 
-/// The others are compared with the first one.
-const NAMES: [&str; 4] = ["C++ AoS", "C++ Hand-Tuned SoA", "Apex SIMD", PARALLEL];
+/// The others are compared with the first one. The last one only takes part if there is an NVIDIA GPU.
+const NAMES: [&str; 5] = ["C++ AoS", "C++ Hand-Tuned SoA", "Apex SIMD", PARALLEL, GPU];
 const PARALLEL: &str = "Apex Parallel + SIMD";
+const GPU: &str = "Apex GPU";
 
 fn source(name: &str) -> &'static str {
     match name {
         "C++ AoS" => include_str!("../benchmarks/particles_aos.cpp"),
         "C++ Hand-Tuned SoA" => include_str!("../benchmarks/particles_soa.cpp"),
         PARALLEL => include_str!("../benchmarks/particles_parallel.apx"),
+        GPU => include_str!("../benchmarks/particles_gpu.apx"),
         _ => include_str!("../benchmarks/particles_simd.apx"),
     }
 }
@@ -36,10 +38,17 @@ pub fn run() -> Result<()> {
 }
 
 fn compare(dir: &Path) -> Result<()> {
-    println!("Compiling {} versions with -O3 -march=native ...", NAMES.len());
+    // Comes with NVIDIA's driver.
+    let has_gpu = Command::new("nvidia-smi").output().is_ok_and(|output| output.status.success());
+    let names = if has_gpu { &NAMES[..] } else { &NAMES[..4] };
+    println!("Compiling {} versions with -O3 -march=native ...", names.len());
     let mut loops = Vec::new();
-    for (i, name) in NAMES.into_iter().enumerate() {
+    for (i, &name) in names.iter().enumerate() {
         build(name, source(name), &program(dir, i))?;
+        // The CPU only waits for the GPU, so there is nothing to compare.
+        if name == GPU {
+            continue;
+        }
         let assembly = format!("{}.s", program(dir, i));
         build(name, source(name), &assembly)?;
         let hot = hot_loop(&std::fs::read_to_string(assembly)?);
@@ -50,17 +59,17 @@ fn compare(dir: &Path) -> Result<()> {
     crate::clang("clang++", "c++", "int main() {}", &empty, false)?;
 
     println!("Running {WARMUP_ROUNDS} warmup and {ROUNDS} timed rounds of {PARTICLES} particles x {STEPS} steps ...");
-    println!("{PARALLEL} may use every core, the others are held to one.");
-    let all_cores = allowed_processors();
-    let mut times = vec![Vec::new(); NAMES.len()];
+    println!("{PARALLEL} may use every core, {GPU} the graphics card, the others are held to one core.");
+    let all_cores = processors::allowed();
+    let mut times = vec![Vec::new(); names.len()];
     let mut startups = times.clone();
-    let mut results = vec![Vec::new(); NAMES.len()];
+    let mut results = vec![Vec::new(); names.len()];
     let mut pinned = true;
     for round in 0..WARMUP_ROUNDS + ROUNDS {
         // Each round starts with another version, so none always runs in the wake of the same neighbour.
-        for i in (0..NAMES.len()).map(|i| (i + round) % NAMES.len()) {
+        for i in (0..names.len()).map(|i| (i + round) % names.len()) {
             // Intel numbers its fast cores first. The very first one also handles most of the interrupts.
-            pinned &= allow_processors(if NAMES[i] == PARALLEL { all_cores } else { 1 << 2 });
+            pinned &= processors::allow(if [PARALLEL, GPU].contains(&names[i]) { all_cores } else { 1 << 2 });
             let start = Instant::now();
             Command::new(&empty).output()?;
             let startup = start.elapsed();
@@ -75,43 +84,60 @@ fn compare(dir: &Path) -> Result<()> {
         println!("Could not control which cores the programs run on, so expect the times to vary more.");
     }
 
-    for (name, hot) in NAMES.iter().zip(&loops) {
+    for (name, hot) in names.iter().zip(&loops) {
         println!("\nHot loop of {name}:");
         hot.iter().for_each(|line| println!("    {line}"));
     }
-    print_instructions(&loops);
-    print_results(&results)?;
-    print_times(&mut times, &mut startups);
+    print_instructions(&names[..loops.len()], &loops);
+    print_results(names, &results)?;
+    print_times(names, &mut times, &mut startups);
     Ok(())
 }
 
+/// Which processors this thread, and so the programs it starts, may use, as a bit mask. A CPU with fast and slow cores
+/// otherwise gives times up to five times apart, depending on where the system puts each run.
 #[cfg(windows)]
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn GetCurrentProcess() -> *mut std::ffi::c_void;
-    fn GetProcessAffinityMask(process: *mut std::ffi::c_void, mask: *mut usize, system: *mut usize) -> i32;
-    fn SetProcessAffinityMask(process: *mut std::ffi::c_void, mask: usize) -> i32;
-}
-
-/// Bit mask of the processors this process may use, or 0 if unknown.
-fn allowed_processors() -> usize {
-    let mut mask = 0;
-    #[cfg(windows)]
-    // SAFETY: both pointers are to live variables, and the handle of the current process is always valid.
-    unsafe {
-        GetProcessAffinityMask(GetCurrentProcess(), &mut mask, &mut 0);
+mod processors {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn GetProcessAffinityMask(process: *mut std::ffi::c_void, mask: *mut usize, system: *mut usize) -> i32;
+        fn SetProcessAffinityMask(process: *mut std::ffi::c_void, mask: usize) -> i32;
     }
-    mask
+
+    pub fn allowed() -> usize {
+        let mut mask = 0;
+        // SAFETY: both pointers are to live variables, and the handle of the current process is always valid.
+        unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut mask, &mut 0) };
+        mask
+    }
+
+    pub fn allow(mask: usize) -> bool {
+        // SAFETY: both only take plain values, and the handle of the current process is always valid.
+        unsafe { SetProcessAffinityMask(GetCurrentProcess(), mask) != 0 }
+    }
 }
 
-/// Keeps this process, and so the programs it starts, on some processors. A CPU with fast and slow cores otherwise gives
-/// times up to five times apart, depending on where Windows puts each run.
-fn allow_processors(mask: usize) -> bool {
-    #[cfg(windows)]
-    // SAFETY: both only take plain values, and the handle of the current process is always valid.
-    return unsafe { SetProcessAffinityMask(GetCurrentProcess(), mask) != 0 };
-    #[cfg(not(windows))]
-    return mask == 0;
+#[cfg(not(windows))]
+mod processors {
+    unsafe extern "C" {
+        fn sched_getaffinity(thread: i32, size: usize, set: *mut [usize; 16]) -> i32;
+        fn sched_setaffinity(thread: i32, size: usize, set: *const [usize; 16]) -> i32;
+    }
+
+    pub fn allowed() -> usize {
+        let mut set = [0; 16];
+        // SAFETY: `set` is as large as the size says, and 0 is the current thread.
+        unsafe { sched_getaffinity(0, size_of_val(&set), &mut set) };
+        set[0]
+    }
+
+    pub fn allow(mask: usize) -> bool {
+        let mut set = [0; 16];
+        set[0] = mask;
+        // SAFETY: `set` is as large as the size says, and 0 is the current thread.
+        unsafe { sched_setaffinity(0, size_of_val(&set), &set) == 0 }
+    }
 }
 
 fn program(dir: &Path, version: usize) -> String {
@@ -125,7 +151,8 @@ fn build(name: &str, source: &str, out: &str) -> Result<()> {
     let path = "benchmarks";
     let llvm = crate::compile("build", path, source)
         .map_err(|errors| Error::other(errors.iter().map(|e| e.render(path, source)).collect::<Vec<_>>().join("\n")))?;
-    crate::build_native(&llvm.expect("`build` always generates code"), out)
+    let llvm = crate::embed_gpu(llvm.expect("`build` always generates code"))?;
+    crate::build_native(&llvm, out)
 }
 
 /// Runs a program that prints one number per line.
@@ -221,14 +248,14 @@ fn print_row(label: &str, cells: impl IntoIterator<Item = String>) {
     println!("{label:<26}{cells}");
 }
 
-fn print_header(title: &str) {
+fn print_header(title: &str, names: &[&str]) {
     println!();
-    print_row(title, NAMES.map(String::from));
-    println!("{}", "-".repeat(26 + 22 * NAMES.len()));
+    print_row(title, names.iter().map(|name| name.to_string()));
+    println!("{}", "-".repeat(26 + 22 * names.len()));
 }
 
-fn print_instructions(loops: &[Vec<String>]) {
-    print_header("Hot loop");
+fn print_instructions(names: &[&str], loops: &[Vec<String>]) {
+    print_header("Hot loop", names);
     print_row(
         "SIMD registers",
         loops.iter().map(|hot| match lanes(hot) {
@@ -262,8 +289,8 @@ fn print_instructions(loops: &[Vec<String>]) {
     }
 }
 
-fn print_results(results: &[Vec<f64>]) -> Result<()> {
-    print_header("Results");
+fn print_results(names: &[&str], results: &[Vec<f64>]) -> Result<()> {
+    print_header("Results", names);
     for (i, label) in ["Energy, all steps", "Final spread"].iter().enumerate() {
         print_row(label, results.iter().map(|r| r.get(i).map_or("missing".into(), |n| format!("{n:.4}"))));
     }
@@ -278,7 +305,7 @@ fn print_results(results: &[Vec<f64>]) -> Result<()> {
     Ok(())
 }
 
-fn print_times(times: &mut [Vec<f64>], startups: &mut [Vec<f64>]) {
+fn print_times(names: &[&str], times: &mut [Vec<f64>], startups: &mut [Vec<f64>]) {
     times.iter_mut().chain(startups.iter_mut()).for_each(|t| t.sort_by(f64::total_cmp));
     let medians = |times: &[Vec<f64>]| times.iter().map(|t| t[t.len() / 2]).collect::<Vec<_>>();
     let throughput = |times: &[f64]| {
@@ -287,12 +314,12 @@ fn print_times(times: &mut [Vec<f64>], startups: &mut [Vec<f64>]) {
     };
     let milliseconds = |label: &str, times: &[f64]| print_row(label, times.iter().map(|t| format!("{t:.1}")));
     let speedups = |times: &[f64]| {
-        for (name, base) in NAMES.iter().zip(times).take(2) {
+        for (name, base) in names.iter().zip(times).take(2) {
             print_row(&format!("vs {name}"), times.iter().map(|t| format!("{:.2}x", base / t)));
         }
     };
 
-    print_header("Whole program");
+    print_header("Whole program", names);
     let whole = medians(times);
     milliseconds("Median, ms", &whole);
     milliseconds("Fastest, ms", &times.iter().map(|t| t[0]).collect::<Vec<_>>());
@@ -300,7 +327,7 @@ fn print_times(times: &mut [Vec<f64>], startups: &mut [Vec<f64>]) {
     throughput(&whole);
     speedups(&whole);
 
-    print_header("Without process startup");
+    print_header("Without process startup", names);
     let startup = medians(startups);
     let work: Vec<_> = whole.iter().zip(&startup).map(|(whole, startup)| whole - startup).collect();
     milliseconds("Empty program, ms", &startup);
@@ -317,9 +344,10 @@ mod tests {
     fn versions_agree_with_each_other_and_with_the_constants() {
         let dir = std::env::temp_dir().join(format!("apex-bench-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        // One word is the whole difference between the two Apex programs, apart from the first comment.
-        let [simd, parallel] = ["Apex SIMD", PARALLEL].map(|name| source(name).split_once('\n').unwrap().1);
+        // One word is the whole difference between the Apex programs, apart from the first comment.
+        let [simd, parallel, gpu] = ["Apex SIMD", PARALLEL, GPU].map(|name| source(name).split_once('\n').unwrap().1);
         assert_eq!(simd.replace("simd for", "parallel simd for"), parallel);
+        assert_eq!(simd.replace("simd for", "gpu simd for"), gpu);
         let results: Vec<_> = NAMES
             .iter()
             .enumerate()

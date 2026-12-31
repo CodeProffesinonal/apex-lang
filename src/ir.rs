@@ -165,6 +165,8 @@ pub enum TypedStmt {
         reductions: Vec<Reduction>,
         /// `Some` for `parallel for`: the variables from outside that the body uses, without constants.
         parallel: Option<Vec<LocalId>>,
+        /// `gpu for`, which is also `parallel` for when there is no GPU.
+        gpu: bool,
     },
     Break,
     Continue,

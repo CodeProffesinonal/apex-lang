@@ -236,7 +236,7 @@ impl<'src> Parser<'_, 'src> {
         use TokenKind::*;
         while !self.at_item() && self.peek().kind != Eof {
             let starts =
-                matches!(self.peek().kind, Let | Return | If | While | For | Simd | Parallel | Break | Continue);
+                matches!(self.peek().kind, Let | Return | If | While | For | Simd | Parallel | Gpu | Break | Continue);
             if self.braces <= braces && (starts || self.peek().kind == RBrace) {
                 return;
             }
@@ -267,7 +267,7 @@ impl<'src> Parser<'_, 'src> {
                 self.advance();
                 StmtKind::While { cond: self.header_expr()?, body: self.block()? }
             }
-            TokenKind::For | TokenKind::Simd | TokenKind::Parallel => self.for_stmt()?,
+            TokenKind::For | TokenKind::Simd | TokenKind::Parallel | TokenKind::Gpu => self.for_stmt()?,
             TokenKind::Break => {
                 self.advance();
                 self.semicolon()?;
@@ -309,7 +309,8 @@ impl<'src> Parser<'_, 'src> {
     }
 
     fn for_stmt(&mut self) -> Result<StmtKind<'src>> {
-        let parallel = self.eat(TokenKind::Parallel);
+        let gpu = self.eat(TokenKind::Gpu);
+        let parallel = gpu || self.eat(TokenKind::Parallel);
         let simd = self.eat(TokenKind::Simd);
         self.expect(TokenKind::For, "`for`")?;
         let var = self.name()?;
@@ -317,7 +318,7 @@ impl<'src> Parser<'_, 'src> {
         let first = self.header_expr()?;
         let iter =
             if self.eat(TokenKind::DotDot) { Iter::Range(first, self.header_expr()?) } else { Iter::Elements(first) };
-        Ok(StmtKind::For { parallel, simd, var, iter, body: self.block()? })
+        Ok(StmtKind::For { gpu, parallel, simd, var, iter, body: self.block()? })
     }
 
     fn expr_stmt(&mut self) -> Result<StmtKind<'src>> {
@@ -590,7 +591,7 @@ mod tests {
         assert!(matches!(element.kind, TypeKind::Struct("Particle")));
         assert!(matches!(update.ret.as_ref().unwrap().kind, TypeKind::F32));
 
-        let StmtKind::For { parallel: false, simd: true, var, iter: Iter::Elements(items), body } =
+        let StmtKind::For { parallel: false, simd: true, var, iter: Iter::Elements(items), body, .. } =
             &update.body[1].kind
         else {
             panic!()
@@ -766,7 +767,11 @@ mod tests {
         assert!(p.constants[1].ty.is_some() && p.functions[0].comptime);
         with_stmts("parallel for i in 0..n { } parallel simd for p in ps { }", |s| {
             assert!(matches!(s[0].kind, StmtKind::For { parallel: true, simd: false, .. }));
-            assert!(matches!(s[1].kind, StmtKind::For { parallel: true, simd: true, .. }));
+            assert!(matches!(s[1].kind, StmtKind::For { gpu: false, parallel: true, simd: true, .. }));
+        });
+        with_stmts("gpu for i in 0..n { } gpu simd for p in ps { }", |s| {
+            assert!(matches!(s[0].kind, StmtKind::For { gpu: true, parallel: true, simd: false, .. }));
+            assert!(matches!(s[1].kind, StmtKind::For { gpu: true, parallel: true, simd: true, .. }));
         });
     }
 

@@ -11,9 +11,22 @@ fn temp(name: &str) -> PathBuf {
 }
 
 fn apex(name: &str, command: &str, src: &str, extra: &[&str]) -> Output {
+    prepare(name, command, src).args(extra).output().unwrap()
+}
+
+fn prepare(name: &str, command: &str, src: &str) -> Command {
     let file = temp(&format!("{name}.apx"));
     std::fs::write(&file, src).unwrap();
-    Command::new(env!("CARGO_BIN_EXE_apex")).arg(command).arg(file).args(extra).output().unwrap()
+    let mut apex = Command::new(env!("CARGO_BIN_EXE_apex"));
+    apex.arg(command).arg(file);
+    apex
+}
+
+/// The same program with and without a GPU. On a computer that has none, both run on the CPU.
+fn on_gpu_and_cpu(name: &str, src: &str) -> [Output; 2] {
+    let gpu = apex(name, "run", src, &[]);
+    // NVIDIA's driver then reports that there is no GPU.
+    [gpu, prepare(name, "run", src).env("CUDA_VISIBLE_DEVICES", "-1").output().unwrap()]
 }
 
 /// The C runtime writes `\r\n` on Windows.
@@ -615,7 +628,11 @@ fn parallel_sums_do_not_depend_on_the_number_of_threads() {
     let output = apex("threads", "build", src, &["-o", exe.to_str().unwrap()]);
     assert!(output.status.success(), "{}", stderr(&output));
     let run = |affinity: &str| {
-        let output = Command::new("cmd").args(["/c", "start", "/b", "/wait", "/affinity", affinity]).arg(&exe).output();
+        let output = if cfg!(windows) {
+            Command::new("cmd").args(["/c", "start", "/b", "/wait", "/affinity", affinity]).arg(&exe).output()
+        } else {
+            Command::new("taskset").arg(affinity).arg(&exe).output()
+        };
         String::from_utf8(output.unwrap().stdout).unwrap()
     };
     let one = run("1");
@@ -643,7 +660,7 @@ fn parallel_loops_vectorize_in_their_own_function() {
     let ir = llvm("parallel_ir", &src);
     let chunk = function(&ir, "define internal void @apx.update_particles.parallel.0(", "\n}");
     assert!(chunk.contains("ptr noalias align 64 %particles.0.x") && chunk.contains("!llvm.loop !2"), "{chunk}");
-    assert!(!llvm("serial_ir", SAMPLE).contains("CreateThread"));
+    assert!(!llvm("serial_ir", SAMPLE).contains("@apx.rt.parallel("));
     let out = temp("parallel.s");
     let output = apex("parallel_asm", "build", &src, &["-o", out.to_str().unwrap()]);
     assert!(output.status.success() && stderr(&output).is_empty(), "{}", stderr(&output));
@@ -664,7 +681,7 @@ fn every_error_is_reported() {
 fn readme_examples_work() {
     let readme = include_str!("../README.md").replace("\r\n", "\n");
     let examples: Vec<_> = readme.split("```rust\n").skip(1).map(|rest| rest.split("```").next().unwrap()).collect();
-    assert_eq!(examples.len(), 5);
+    assert_eq!(examples.len(), 6);
     for (i, example) in examples.into_iter().enumerate() {
         let name = format!("readme{i}");
         let output = apex(&name, if example.contains("fn main") { "run" } else { "check" }, example, &[]);
@@ -672,7 +689,8 @@ fn readme_examples_work() {
         let text = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
         assert_eq!(
             text.trim_end(),
-            ["100000", "1.5", "true true", &format!("{}: ok", temp("readme3.apx").display()), "256 1 5050"][i]
+            ["100000", "1.5", "true true", &format!("{}: ok", temp("readme3.apx").display()), "1 10000", "256 1 5050"]
+                [i]
         );
     }
 }
@@ -718,4 +736,132 @@ fn command_line_errors() {
     let output = apex("no_out", "build", "fn main() { }", &[]);
     assert!(!output.status.success() && stderr(&output).contains("usage:"), "{}", stderr(&output));
     assert_eq!(run("exit_code", "fn main() -> i32 { return 42; }"), 42);
+}
+
+#[test]
+fn gpu_loops_compute_exactly_what_the_cpu_does() {
+    let src = "struct P { a: f32, b: f32, c: f64, d: f64, n: i32, m: i64, u: usize, on: bool }
+        fn main() {
+            let mut ps = soa[P; 4096];
+            for i in 0..ps.len {
+                ps[i].a = 0.3 + i as f32 * 0.7; ps[i].b = 1.0 / (i as f32 + 0.1);
+                ps[i].c = i as f64 * 1.1; ps[i].d = 1.0 / (i as f64 + 3.0);
+                ps[i].n = i as i32 * 77777 - 90000000; ps[i].m = (i as i64 - 2000) * 123456789012; ps[i].u = i * 9999991;
+            }
+            gpu for p in &mut ps {
+                p.a = sqrt(p.a / p.b) - floor(p.a * p.b + 0.5) + ceil(p.b) + abs(p.b - p.a) + min(p.a, p.b) * max(p.a, 3.0)
+                    + fma(p.a, p.b, p.a);
+                p.c = sqrt(p.c / p.d) - floor(p.c * p.d + 0.5) + ceil(p.d) + abs(p.d - p.c) + min(p.c, p.d) * max(p.c, 3.0)
+                    + fma(p.c, p.d, p.c);
+                p.on = p.a > 1.0 && p.c < 5000.0;
+                p.n = (p.n / 7) % 1000 + (p.n << 33) + (p.n >> 3) + (p.a * 1e9) as i32 + abs(p.n) + min(p.n, 5);
+                p.m = (p.m / 7) % 1000003 + (p.m << 67) + (p.m >> 3) + (p.c * 1e18) as i64 + p.on as i64;
+                p.u = (p.u / 7) % 1003 + (p.u >> 3) + (p.b * -4.0) as usize + max(p.u, 77) ^ 12345;
+            }
+            for p in &ps { print(p.a, p.b, p.c, p.d, p.n, p.m, p.u, p.on); }
+        }";
+    let [gpu, cpu] = on_gpu_and_cpu("gpu_math", src);
+    assert!(gpu.status.success() && stderr(&gpu).is_empty(), "{}", stderr(&gpu));
+    let [gpu, cpu] = [gpu, cpu].map(|output| String::from_utf8(output.stdout).unwrap());
+    assert_eq!(gpu.lines().count(), 4096);
+    assert!(gpu.lines().eq(cpu.lines()), "{:?}", gpu.lines().zip(cpu.lines()).find(|(gpu, cpu)| gpu != cpu));
+}
+
+#[test]
+fn gpu_loops_use_what_is_around_them() {
+    all_true(
+        "gpu_captures",
+        "struct V { a: f32, b: i32 }
+         struct P { x: f32, y: f32 }
+         struct T { v: f64 }
+         comptime fn table() -> soa[T; 64] {
+             let mut t = soa[T; 64]; for i in 0..64 { t[i].v = (i * i) as f64 / 4.0; } return t;
+         }
+         comptime let TABLE = table();
+         fn look(i: usize) -> f64 { return TABLE[i % 64].v; }
+         fn both(ps: &soa[P], i: usize, v: &V) -> f32 { return ps[i].x * v.a + v.b as f32; }
+         fn part(ps: &mut soa[P], qs: &soa[P], v: V, on: bool, flag: &bool, scale: &V, more: &f32) {
+             gpu for i in 0..ps.len {
+                 if i == 998 { continue; }
+                 if on && *flag {
+                     let mut w = v; w.a += 1.0;
+                     ps[i] = P { x: w.a, y: both(qs, i, &v) + scale.a + *more };
+                 } else { ps[i].y = look(i) as f32; }
+             }
+         }
+         fn total(ps: &soa[P]) -> i64 { let mut t: i64 = 0; gpu for p in ps { t += p.x as i64; } return t; }",
+        "let mut ps = soa[P; 1000]; let mut qs = soa[P; 1000];
+         for i in 0..qs.len { qs[i].x = i as f32; }
+         let v = V { a: 1.5, b: 7 }; let s = V { a: 100.0, b: 0 }; let yes = true; let no = false; let more: f32 = 0.5;
+         part(&mut ps, &qs, v, true, &yes, &s, &more);
+         let first = ps[999]; let skipped = ps[998];
+         part(&mut ps, &qs, v, true, &no, &s, &more);
+         let mut nested: i64 = 0; parallel for i in 0..8 { nested += total(&qs); }
+         let mut rounds: f64 = 0.0; for r in 0..100 { gpu for i in 0..64 { rounds += look(i + r); } }
+         let mut product = 3; let mut left = 0; let from: i32 = -5;
+         gpu for i in from..12 { if i > 0 { product *= i; } left -= 2; }
+         gpu for i in 7..3 { product *= 5; left += 1; }
+         let mut many: usize = 0; let big: usize = 5000001; gpu for i in 0..big { many += i; }",
+        &[
+            "first.x == 2.5 && first.y == 999.0 * 1.5 + 107.5",
+            "skipped.x == 0.0 && skipped.y == 0.0",
+            "ps[999].x == 2.5 && ps[999].y == (39 * 39) as f32 / 4.0",
+            "nested == 8 * 499500",
+            "rounds == 100.0 * 85344.0 / 4.0",
+            "product == 119750400 && left == -34",
+            "many == 12500002500000",
+        ],
+    );
+}
+
+#[test]
+fn gpu_loops_really_run_on_the_gpu() {
+    // A GPU adds up one result for each pass, in pairs. The CPU does it in 64 pieces, and rounds differently on the way.
+    let src =
+        "fn main() { let mut s: f32 = 0.0; gpu for i in 0..100000 { s += 1.0 / (i + 1) as f32; } print(s as f64); }";
+    let [gpu, cpu] = on_gpu_and_cpu("gpu_used", src).map(|output| {
+        assert!(output.status.success() && stderr(&output).is_empty(), "{}", stderr(&output));
+        String::from_utf8(output.stdout).unwrap().trim().parse::<f64>().unwrap()
+    });
+    assert!((gpu - 12.090146).abs() < 1e-5 && (cpu - 12.090146).abs() < 1e-3, "{gpu} {cpu}");
+    let has_gpu = Command::new("nvidia-smi").output().is_ok_and(|output| output.status.success());
+    assert_eq!(gpu != cpu, has_gpu, "{gpu} {cpu}");
+}
+
+#[test]
+fn errors_on_the_gpu_look_like_all_others() {
+    for (name, body, message, at) in [
+        ("gpu_oob", "t += ps[i / 100].x;", "is out of range for length 10", "2:9"),
+        ("gpu_div", "t += 1 / (i as i32 - 4000);", "division by zero", "2:6"),
+        ("gpu_inner", "t += third(ps[0].x);", "division by zero", "1:54"),
+    ] {
+        let src = format!(
+            "struct P {{ x: i32 }} fn third(x: i32) -> i32 {{ return 1 / x; }} fn main() {{ let ps = soa[P; 10]; let mut t = 0; gpu for i in 0..5000 {{\n{body} }} print(t); }}"
+        );
+        for output in on_gpu_and_cpu(name, &src) {
+            let text = stderr(&output);
+            assert_eq!((output.status.code(), text.matches("error:").count()), (Some(101), 1), "{text}");
+            assert!(text.contains(message) && text.trim_end().ends_with(&format!("{name}.apx:{at}")), "{text}");
+            assert!(output.stdout.is_empty());
+        }
+    }
+}
+
+#[test]
+fn gpu_loops_only_copy_back_what_they_write() {
+    let ir = llvm(
+        "gpu_ir",
+        "struct P { x: f32, y: f32 } fn f(ps: &mut soa[P], qs: &soa[P]) { gpu for i in 0..ps.len { ps[i].y = qs[i].x; } }
+         fn main() { }",
+    );
+    let f = function(&ir, "define void @apx.f(", "\n}");
+    let kinds: Vec<_> = (0..4)
+        .map(|item| {
+            let field = format!("ptr %gpu.0.items, i64 {item}, i32 2\n  store i64 ");
+            f.split(&field).nth(1).unwrap_or_else(|| panic!("{field}\n{f}")).chars().next().unwrap()
+        })
+        .collect();
+    assert_eq!(kinds, ['1', '3', '1', '1']);
+    assert!(ir.contains("@apx.gpu.code = private constant") && ir.contains(".entry apx_gpu_0("));
+    assert!(!llvm("no_gpu_ir", SAMPLE).contains("apx.gpu"));
 }
