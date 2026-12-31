@@ -1,0 +1,653 @@
+//! End to end: runs the real compiler, clang, and the programs they produce. Needs clang and a CPU with AVX and FMA.
+
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+const SAMPLE: &str = include_str!("../examples/particles.apx");
+
+/// A path for this test's own files.
+fn temp(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name)
+}
+
+fn apex(name: &str, command: &str, src: &str, extra: &[&str]) -> Output {
+    let file = temp(&format!("{name}.apx"));
+    std::fs::write(&file, src).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_apex")).arg(command).arg(file).args(extra).output().unwrap()
+}
+
+/// The C runtime writes `\r\n` on Windows.
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).replace("\r\n", "\n")
+}
+
+/// Exit code of the program. Anything on stderr, such as a clang warning, is a failure.
+#[track_caller]
+fn run(name: &str, src: &str) -> i32 {
+    let output = apex(name, "run", src, &[]);
+    assert_eq!(stderr(&output), "");
+    output.status.code().unwrap()
+}
+
+fn llvm(name: &str, src: &str) -> String {
+    let output = apex(name, "emit-llvm", src, &[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// One function's part of the IR or assembly.
+fn function<'a>(text: &'a str, start: &str, end: &str) -> &'a str {
+    let text = &text[text.find(start).unwrap()..];
+    &text[..text.find(end).unwrap()]
+}
+
+/// Runs `setup` in `main`, then expects every Apex expression in `checks` to be true.
+#[track_caller]
+fn all_true(name: &str, items: &str, setup: &str, checks: &[&str]) {
+    let checked: String =
+        checks.iter().enumerate().map(|(i, check)| format!("if !({check}) {{ return {}; }}\n", i + 1)).collect();
+    let code = run(name, &format!("{items}\nfn main() -> i32 {{\n{setup}\n{checked}return 0;\n}}"));
+    assert!(code == 0, "false: {}", checks.get(code as usize - 1).unwrap_or(&"(crashed)"));
+}
+
+#[test]
+fn sample_program_builds_and_runs() {
+    assert_eq!(run("sample", SAMPLE), 0);
+    let exe = temp("sample_built.exe");
+    let output = apex("sample_build", "build", SAMPLE, &["-o", exe.to_str().unwrap()]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(Command::new(exe).status().unwrap().code(), Some(0));
+}
+
+#[test]
+fn sample_ir_has_the_promised_annotations() {
+    let ir = llvm("sample_ir", SAMPLE);
+    for (i, column) in ["x", "y", "vx", "vy"].iter().enumerate() {
+        assert!(ir.contains(&format!("ptr noalias align 64 %particles.0.{column}")), "{ir}");
+        assert!(
+            ir.contains(&format!(
+                "%swarm.0.{column} = call noalias align 64 ptr @apx.rt.alloc(i64 400000, i64 {})",
+                i * 64
+            )),
+            "{ir}"
+        );
+    }
+    assert!(ir.contains(r#"!1 = !{!"llvm.loop.vectorize.enable", i1 true}"#) && ir.contains("!2 = distinct !{!2, !1}"));
+    assert!(function(&ir, "@apx.update_particles(", "\n}").contains(", !llvm.loop !2"));
+    // Only the sum may be reordered, and only the multiplication feeding it may be fused with it.
+    let flagged: Vec<_> = ir.lines().filter(|l| l.contains("reassoc") || l.contains("contract")).collect();
+    let [mul, add] = flagged[..] else { panic!("{flagged:#?}") };
+    assert!(mul.contains("= fmul contract float") && add.contains("= fadd reassoc contract float"), "{flagged:#?}");
+}
+
+#[test]
+fn ordinary_loops_stay_exact_and_checked() {
+    let ir = llvm("exact", &SAMPLE.replace("simd for", "for"));
+    assert!(!ir.contains("reassoc") && !ir.contains("contract") && !ir.contains("!llvm.loop"), "{ir}");
+
+    let ir = llvm(
+        "checks",
+        "struct P { x: f32 }
+         fn checked(ps: &soa[P], n: usize) -> f32 { let mut t: f32 = 0.0; for i in 0..n { t += ps[i].x; } return t; }
+         fn fast(ps: &soa[P], n: usize) -> f32 { let mut t: f32 = 0.0; simd for i in 0..n { t += sqrt(ps[i].x); } return t; }
+         fn wide(x: f64) -> f64 { return sqrt(x); }",
+    );
+    assert!(function(&ir, "@apx.checked(", "\n}").contains("call void @apx.rt.fail"));
+    let fast = function(&ir, "@apx.fast(", "\n}");
+    assert!(!fast.contains("@apx.rt.fail") && fast.contains("call float @llvm.sqrt.f32"), "{fast}");
+    assert!(fast.contains("ptr noalias readonly align 64 %ps.0.x"), "{fast}");
+    assert!(ir.contains("call double @llvm.sqrt.f64"));
+}
+
+#[test]
+fn simd_loops_become_vector_instructions() {
+    let assembly = |name: &str, src: &str| {
+        let out = temp(&format!("{name}.s"));
+        let output = apex(name, "build", src, &["-o", out.to_str().unwrap()]);
+        assert!(output.status.success() && stderr(&output).is_empty(), "{}", stderr(&output));
+        function(&std::fs::read_to_string(out).unwrap(), "\napx.update_particles:", "-- End function").to_string()
+    };
+    let simd = assembly("asm_simd", SAMPLE);
+    for instruction in ["vaddps", "vmulps", "vfmadd"] {
+        assert!(simd.lines().any(|l| l.contains(instruction) && l.contains("%ymm")), "no {instruction} in\n{simd}");
+    }
+    let exact = assembly("asm_exact", &SAMPLE.replace("simd for", "for"));
+    assert!(!exact.contains("vfmadd") && !exact.contains("%ymm"), "{exact}");
+}
+
+#[test]
+fn arithmetic() {
+    all_true(
+        "arithmetic",
+        "struct V { x: f64, n: i32 }",
+        // Read back from memory filled in a loop, so clang cannot work the answers out in advance.
+        "let mut vs = soa[V; 100];
+         for i in 0..vs.len { vs[i].x = i as f64 * 0.5; vs[i].n = i as i32 - 50; }
+         let one = vs[51].n; let minus = vs[49].n; let seven = vs[57].n; let zero = vs[0].x; let x = vs[11].x;
+         let big = minus as usize; let max = 2147483647;",
+        &[
+            "seven / 2 == 3 && -seven / 2 == -3 && -seven % 3 == -1 && seven % -3 == 1",
+            "max + one == -2147483648",
+            "one << 33 == 2 && one << 4 == 16 && -8 >> one == -4 && big >> 63 == 1",
+            "seven & 3 == 3 && seven | 8 == 15 && seven ^ 1 == 6 && !seven == -8",
+            "big == 18446744073709551615 && big > 1 && big / 2 == 9223372036854775807 && big % 10 == 5",
+            "minus < one && minus <= minus && one > minus && one >= one && one != minus",
+            "x == 5.5 && x % 2.0 == 1.5 && x / 2.0 == 2.75 && -x < zero",
+            "0.1 * (x - 2.5) == 0.30000000000000004 && 0.1 * (x - 2.5) != 0.3",
+            "(x + 0.49) as i32 == 5 && (-x) as i32 == -5 && (x * 1e30) as i32 == max && (x * -1e30) as i64 < -9e18 as i64",
+            "(zero / zero) as i32 == 0 && zero / zero != zero / zero && (-x) as usize == 0",
+            "minus as i64 == -1 && big as i32 == -1 && seven as f32 == 7.0 && big as f64 > 1.8e19 && true as i32 == one",
+            "x as f32 as f64 == x && (0.1 as f32) as f64 != 0.1 && 1e300 > x && 1.5e-7 < x",
+            "sqrt(x + 30.75) > 6.02 && sqrt(x * 0.0 + 16.0) == 4.0 && sqrt(-x) != sqrt(-x)",
+            "(true ^ (one == 1)) == false && !(one == 2) && ((one == 1) | (one == 2))",
+        ],
+    );
+}
+
+#[test]
+fn control_flow() {
+    all_true(
+        "control_flow",
+        "fn bump(n: &mut i32) -> bool { *n += 1; return true; }
+         fn fib(n: i32) -> i32 { if n < 2 { return n; } return fib(n - 1) + fib(n - 2); }
+         fn sign(n: i32) -> i32 { if n < 0 { return -1; } else if n == 0 { return 0; } else { return 1; } }
+         fn find(limit: i32) -> i32 { let mut i = 0; while true { if i * i > limit { return i; } i += 1; } return -1; }",
+        "let mut skipped = 0; let a = false && bump(&mut skipped); let b = true || bump(&mut skipped);
+         let mut ran = 0; let c = true && bump(&mut ran); let d = false || bump(&mut ran);
+         let mut odd = 0; for i in 0..10 { if i % 2 == 0 { continue; } if i > 7 { break; } odd += i as i32; }
+         let mut none = 0; for i in 5..3 { none += 1; }
+         let mut below = 0; for i in -3 as i32..3 { below += i; }
+         let mut end = 3; let mut times = 0; for i in 0..end { end = 100; times += 1; }
+         let mut nested = 0; for i in 0..4 { for j in 0..4 { if j == i { break; } nested += 1; } }",
+        &[
+            "!a && b && skipped == 0",
+            "c && d && ran == 2",
+            "odd == 1 + 3 + 5 + 7",
+            "none == 0 && below == -3 && times == 3 && nested == 6",
+            "fib(20) == 6765 && find(99) == 10",
+            "sign(-5) == -1 && sign(0) == 0 && sign(5) == 1",
+        ],
+    );
+}
+
+#[test]
+fn structs_and_memory() {
+    all_true(
+        "structs_and_memory",
+        "struct P { id: i32, on: bool, x: f64 } struct Pair { a: P, b: P }
+         fn make(id: i32) -> P { return P { x: id as f64, id: id, on: id > 1 }; }
+         fn swap(p: &mut Pair) { let a = p.a; p.a = p.b; p.b = a; }
+         fn fill(ps: &mut soa[P], from: i32) { for i in 0..ps.len { ps[i] = make(from + i as i32); } }
+         fn add(ps: &mut soa[P]) { for p in ps { p.x += 0.5; p.on = !p.on; } }
+         fn total(ps: &soa[P]) -> f64 { let mut t = 0.0; for p in ps { t += p.x; } return t; }
+         fn set(x: &mut f64, flag: &mut bool) { *x = 9.0; *flag = true; }",
+        "let mut fresh = soa[P; 3]; let mut ps = soa[P; 5]; fill(&mut ps, 0); add(&mut ps);
+         let mut copy = ps[2]; copy.id = 77;
+         let mut pair = Pair { a: make(1), b: make(2) }; swap(&mut pair);
+         let before = pair; pair.a.x = 50.0;
+         let mut on = false; let mut value = 0.0; set(&mut value, &mut on);
+         if true { let r = &mut ps[4].x; *r *= 2.0; }
+         let view = &ps; let inner = &pair.b;",
+        &[
+            "fresh[0].id == 0 && !fresh[1].on && fresh[2].x == 0.0 && fresh.len == 3",
+            "ps[0].on && ps[1].on && !ps[2].on && ps[3].x == 3.5 && view[4].x == 9.0 && view.len == 5",
+            "copy.id == 77 && ps[2].id == 2 && copy.x == 2.5 && !copy.on",
+            "pair.a.id == 2 && pair.b.id == 1 && before.a.x == 2.0 && pair.a.x == 50.0",
+            "inner.id == 1 && (*inner).x == 1.0 && !inner.on && before.a.on",
+            "make(7).x == 7.0 && make(7).on && (P { id: 3, on: false, x: 0.0 }).id == 3",
+            "on && value == 9.0",
+            "total(view) == 0.5 + 1.5 + 2.5 + 3.5 + 9.0",
+        ],
+    );
+}
+
+#[test]
+fn simd_loops_compute_the_right_answers() {
+    // Whole numbers add up exactly in any order. 1003 is not a multiple of any vector width.
+    all_true(
+        "simd_answers",
+        "struct P { x: f32, n: i32, on: bool }
+         fn half(x: f32) -> f32 { if x < 0.0 { return 0.0; } return twice(x) * 0.25; }
+         fn twice(x: f32) -> f32 { return x + x; }",
+        "let mut ps = soa[P; 1003]; let mut out = soa[P; 1003];
+         simd for i in 0..ps.len { ps[i].x = i as f32; ps[i].n = i as i32; ps[i].on = i > 500; }
+         let mut sum: f32 = 0.0; let mut down: f32 = 0.0; let mut count = 0; let mut some: f32 = 0.0; let mut product = 1;
+         simd for p in ps { sum += p.x; down -= p.x * 1.0; count += p.n; product *= 1 - 2 * (p.n & 1); }
+         simd for p in &ps { if p.on && p.x < 600.0 { some += p.x; } else { some -= 1.0; } }
+         simd for i in 0..out.len { out[i].x = half(ps[i].x) + sqrt(ps[i].x * ps[i].x); out[i].on = !ps[i].on; }
+         let mut wrong = 0; for i in 0..out.len { if out[i].x != i as f32 * 1.5 || out[i].on != (i <= 500) { wrong += 1; } }",
+        &[
+            "sum == 502503.0 && down == -502503.0 && count == 502503",
+            "product == -1",
+            "some == 54450.0 - 904.0",
+            "wrong == 0",
+        ],
+    );
+}
+
+#[test]
+fn n_body_with_sqrt() {
+    // Two equal masses at distance 2 pull each other with 1 / 2^2, so nothing moves the centre of mass.
+    all_true(
+        "n_body",
+        "struct Body { x: f32, vx: f32, mass: f32 }
+         fn step(bodies: &mut soa[Body], dt: f32) {
+             for i in 0..bodies.len {
+                 let at = bodies[i].x;
+                 let mut ax: f32 = 0.0;
+                 simd for b in &bodies {
+                     let dx = b.x - at;
+                     let d2 = dx * dx + 0.000001;
+                     ax += b.mass * dx / (d2 * sqrt(d2));
+                 }
+                 bodies[i].vx += ax * dt;
+             }
+             simd for b in bodies { b.x += b.vx * dt; }
+         }",
+        "let mut bodies = soa[Body; 2];
+         bodies[0] = Body { x: -1.0, vx: 0.0, mass: 1.0 }; bodies[1] = Body { x: 1.0, vx: 0.0, mass: 1.0 };
+         step(&mut bodies, 0.5); let v = bodies[0].vx;",
+        &["v > 0.12499 && v < 0.12501", "bodies[1].vx == -v", "bodies[0].x == -1.0 + v * 0.5"],
+    );
+}
+
+#[test]
+fn buffers_are_freed_on_every_path() {
+    let src = "struct P { x: f64 }
+        fn early(i: usize) -> f64 {
+            let mut a = soa[P; 1000];
+            a[1].x = 1.0;
+            for j in 0..3 {
+                let b = soa[P; 1000];
+                if j == 0 { continue; }
+                if i % 2 == 0 { break; }
+                if j == 2 { return a[1].x; }
+            }
+            return a[1].x;
+        }
+        fn main() -> i32 { let mut t = 0.0; for i in 0..5000 { t += early(i); } return (t == 5000.0) as i32; }";
+    // Counted, not run until memory is gone: a real leak would then take the whole PC down with it.
+    let ir = llvm("freed_ir", src);
+    let freed: Vec<_> = function(&ir, "@apx.early(", "\n}")
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("call void @apx.rt.free(ptr %")?.split('.').next())
+        .collect();
+    // `continue`, `break`, the inner `return`, the end of the loop body, the last `return`.
+    assert_eq!(freed, ["b", "b", "b", "a", "b", "a"]);
+    // Freeing something twice would crash here.
+    assert_eq!(run("freed", src), 1);
+}
+
+#[test]
+fn runtime_errors_stop_the_program() {
+    let fails = |name: &str, body: &str, message: &str, at: &str| {
+        let src = format!(
+            "struct P {{ x: i32 }}\nfn main() {{\nlet mut ps = soa[P; 4]; let mut n: usize = 4;\n{body}\nps[0].x = 7; }}"
+        );
+        let output = apex(name, "run", &src, &[]);
+        let text = stderr(&output);
+        assert_eq!(output.status.code(), Some(101), "{body}\n{text}");
+        assert!(text.starts_with(&format!("error: {message}\n --> ")), "{text}");
+        assert!(text.trim_end().ends_with(&format!("{name}.apx:{at}")), "{text}");
+    };
+    fails("oob_write", "ps[n].x = 1;", "index 4 is out of range for length 4", "4:4");
+    fails(
+        "oob 100%s read",
+        "n -= 5; let x = ps[n].x;",
+        "index 18446744073709551615 is out of range for length 4",
+        "4:20",
+    );
+    fails("oob_element", "let p = ps[n + 1];", "index 5 is out of range for length 4", "4:12");
+    fails("oob_borrow", "if true { let r = &mut ps[n].x; }", "index 4 is out of range for length 4", "4:27");
+    fails("div_zero", "ps[0].x /= ps[1].x;", "division by zero", "4:12");
+    fails(
+        "div_overflow",
+        "ps[1].x = -2147483648; ps[2].x = ps[1].x % -1;",
+        "the result of this division does not fit",
+        "4:34",
+    );
+
+    let output = apex("oom", "run", "struct P { x: f64 } fn main() { let ps = soa[P; 1 << 48]; ps[1]; }", &[]);
+    assert_eq!((output.status.code(), stderr(&output).trim()), (Some(101), "error: out of memory"));
+}
+
+#[test]
+fn names_never_collide_with_generated_ones() {
+    all_true(
+        "names",
+        "struct t1 { x: i32, len: i32 } struct main { alloc: t1 }
+         fn alloc(free: i32) -> i32 { return free + 1; } fn free(t2: i32) -> i32 { return alloc(t2); }
+         fn fail() -> i32 { return 3; } fn malloc() -> i32 { return 4; } fn exit(entry: i32) -> i32 { return entry; }
+         fn count(len: &soa[t1]) -> i32 { let mut n = 0; for x in len { n += x.len; } return n; }",
+        "let mut len = soa[t1; 2]; len[1].len = 5; let len2 = len.len;
+         let x = 1; let y = x; let x = 2; let m = main { alloc: t1 { x: 8, len: 9 } };",
+        &[
+            "free(1) == 2 && fail() == 3 && malloc() == 4 && exit(5) == 5",
+            "count(&len) == 5 && len2 == 2 && x == 2 && y == 1 && m.alloc.len == 9",
+        ],
+    );
+}
+
+#[test]
+fn print_writes_numbers() {
+    let src = "struct P { x: f32 } fn main() { let mut ps = soa[P; 2]; ps[1].x = 0.1; let big: usize = 18446744073709551615;
+        print(-5); print(-5000000000 as i64); print(big); print(ps[1].x); print(0.1); print(1.0 / 3.0); print(1e300); }";
+    let output = apex("print", "run", src, &[]);
+    let text = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<_> = text.lines().collect();
+    assert_eq!(lines, ["-5", "-5000000000", "18446744073709551615", "0.1", "0.1", "0.333333333333333", "1e+300"]);
+}
+
+#[test]
+fn print_writes_whole_lines() {
+    let src = "fn main() { let n: usize = 3; print(n, true, 1 == 2, -0.5, 0.1 as f32); parallel for i in 0..500 { print(i, i); } }";
+    let output = apex("print_lines", "run", src, &[]);
+    let text = String::from_utf8(output.stdout).unwrap();
+    let mut lines = text.lines();
+    assert_eq!(lines.next(), Some("3 true false -0.5 0.1"));
+    let mut rest: Vec<usize> =
+        lines.map(|l| l.split_once(' ').filter(|(a, b)| a == b).unwrap().0.parse().unwrap()).collect();
+    rest.sort();
+    assert_eq!(rest, (0..500).collect::<Vec<_>>());
+}
+
+#[test]
+fn math_functions() {
+    all_true(
+        "math",
+        "struct V { x: f64, y: f32, n: i32 }",
+        "let mut vs = soa[V; 100];
+         for i in 0..vs.len { vs[i].x = i as f64 * 0.5; vs[i].y = i as f32 * -0.5; vs[i].n = i as i32 - 50; }
+         let x = vs[5].x; let y = vs[5].y; let n = vs[43].n; let zero = vs[0].x; let big = 5 as usize;
+         let tiny = 1.0 / 134217728.0;
+         let mut most: f32 = 0.0; for v in &vs { most = max(most, abs(v.y)); }
+         simd for v in vs { v.y = min(floor(v.y), -2.0) + fma(v.y, 2.0, 1.0); }",
+        &[
+            "abs(-x) == 2.5 && abs(y) == 2.5 && abs(n) == 7 && abs(big) == 5 && abs(-2147483648 + n + 7) == -2147483648",
+            "floor(x) == 2.0 && ceil(x) == 3.0 && floor(y) == -3.0 && ceil(y) == -2.0",
+            "min(x, 2.0) == 2.0 && max(x, 2.0) == 2.5 && min(n, -8) == -8 && max(n, 3) == 3 && max(big - 6, 1) == big - 6",
+            "min(zero / zero, x) == 2.5 && max(x, zero / zero) == 2.5",
+            "fma(1.0 + tiny, 1.0 - tiny, -1.0 + zero) == -(tiny * tiny) && (1.0 + tiny) * (1.0 - tiny) - 1.0 + zero == 0.0",
+            "abs(sin(x) - 0.5984721441039564) < 1e-15 && abs(cos(x) + 0.8011436155469337) < 1e-15",
+            "abs(exp(x) - 12.182493960703473) < 1e-14 && abs(ln(x) - 0.9162907318741551) < 1e-15",
+            "pow(x, 2.0) == 6.25 && abs(pow(x, 0.5) - sqrt(x)) < 1e-15 && abs(exp(ln(abs(y))) - 2.5) < 0.000001",
+            "most == 49.5 && vs[1].y == -2.0 && vs[9].y == -5.0 - 8.0",
+        ],
+    );
+}
+
+#[test]
+fn compile_time_results_match_run_time() {
+    // `mix` runs once inside the compiler and once in the program, with inputs that clang cannot see through.
+    let items = "struct P { n: i32, x: f32, d: f64, on: bool, u: usize } struct Pair { a: P, b: P }
+         comptime let N: usize = 1 << 4;
+         comptime fn mix(seed: i32) -> P {
+             let mut t = soa[P; N]; let mut state = seed; let mut h: usize = 14695981039346656037;
+             for p in t {
+                 state = state * 1103515245 + 12345;
+                 p.n = (state >> 7) ^ (state << 33); p.x = state as f32 / 65536.0; p.d = p.x as f64 / 3.0;
+                 p.on = state % 3 == 0 || p.x < 0.0 && !(state / 5 > 7); p.u = state as usize % 1000;
+             }
+             let mut out = P { n: 0, x: 0.0, d: 0.0, on: false, u: 0 };
+             for i in 0..t.len {
+                 if i == 5 { continue; } if i == 14 { break; }
+                 let me = t[i]; let r = &mut out;
+                 r.n += min(me.n, 1000) - (-me.n) / 7; r.x += sqrt(abs(me.x)) * 0.1; r.d -= me.d * 1.1 + fma(me.d, 0.1, 1.0);
+                 r.d += sin(me.d) + pow(abs(me.d), 0.3) + floor(me.d) + (me.x * 0.7) as f64; r.on = r.on ^ me.on;
+                 h = (h ^ (me.d * 1e3) as usize ^ me.u) * 1099511628211;
+             }
+             simd for q in &t { out.x = out.x; }
+             out.u = h; swap(&mut out.n, &mut t[3].n);
+             let mut pair = Pair { a: out, b: t[3] }; pair.b.n = pair.a.n + fib(12);
+             return if_true(pair.b.n > 0, pair);
+         }
+         comptime fn swap(a: &mut i32, b: &mut i32) { let c = *a; *a = *b; *b = c; }
+         comptime fn fib(n: i32) -> i32 { if n < 2 { return n; } return fib(n - 1) + fib(n - 2); }
+         comptime fn if_true(which: bool, p: Pair) -> P { if which { return p.a; } let mut a = p.a; a.n = -p.b.n; return a; }
+         comptime let ONE = mix(1); comptime let TWO = mix(-77);
+         comptime fn table() -> soa[P; N] { let mut t = soa[P; N]; for i in 0..N { t[i] = P { n: i as i32 * 3, x: 0.1, d: 0.1, on: i % 2 == 1, u: i }; } return t; }
+         comptime let TABLE = table(); comptime let NOWHERE = 0.0 / 0.0; comptime let FAR: f32 = -1.0 / 0.0;
+         fn sum(ps: &soa[P]) -> i32 { let mut t = 0; simd for p in ps { t += p.n; } return t; }"
+        // Reduction variables cannot be read, so a `simd for` that only reads is enough here.
+        .replace("simd for q in &t { out.x = out.x; }", "let mut s = 0; simd for q in &t { s += q.n; } out.n += s;");
+    all_true(
+        "comptime",
+        &items,
+        "let mut seeds = soa[P; 2]; seeds[0].n = 1; seeds[1].n = -77;
+         let one = mix(seeds[0].n); let two = mix(seeds[1].n); let at = N - 1; let view = &TABLE;",
+        &[
+            "one.n == ONE.n && one.on == ONE.on && one.u == ONE.u",
+            "one.x == ONE.x && one.d == ONE.d",
+            "two.n == TWO.n && two.on == TWO.on && two.u == TWO.u",
+            "two.x == TWO.x && two.d == TWO.d && ONE.d != TWO.d && ONE.u != TWO.u",
+            "TABLE.len == 16 && TABLE[at].n == 45 && TABLE[at].on && !TABLE[0].on && TABLE[2].d == 0.1 && view[3].u == 3",
+            "TABLE[1].x == 0.1 && sum(&TABLE) == 360 && sum(view) == 360",
+            "NOWHERE != NOWHERE && FAR < -3e38 && FAR == FAR",
+        ],
+    );
+    // Finished at compile time means no code is left to run.
+    let ir = llvm(
+        "comptime_ir",
+        "struct P { x: f32 } comptime let T = t(); comptime fn t() -> soa[P; 2] { let mut t = soa[P; 2]; t[1].x = 0.5; return t; }",
+    );
+    assert!(
+        ir.contains("@apx.constant.0.T.x = internal constant [2 x float] [float 0.0, float 0.5], align 64"),
+        "{ir}"
+    );
+    assert!(!ir.contains("@apx.t("), "{ir}");
+
+    let endless = "comptime let N = f(0); comptime fn f(n: i32) -> i32 { return f(n + 1); }";
+    assert!(stderr(&apex("comptime_deep", "check", endless, &[])).contains("nested more than 1000 deep"));
+}
+
+#[test]
+fn parallel_loops_compute_the_right_answers() {
+    all_true(
+        "parallel",
+        "struct P { x: f32, n: i32, on: bool }
+         // Every pass has to run exactly once, whatever the length and the start of the range.
+         fn once(ps: &mut soa[P], from: usize, to: usize) -> bool {
+             for p in ps { p.n = 0; }
+             let mut count = 0; let mut sum: usize = 0; let mut left = 0;
+             parallel for i in from..to { ps[i].n += 1; count += 1; sum += i; left -= 1; }
+             let mut want = 0; let mut expected: usize = 0;
+             for i in 0..ps.len {
+                 let inside = i >= from && i < to;
+                 if inside { want += 1; expected += i; }
+                 if ps[i].n != inside as i32 { return false; }
+             }
+             return count == want && sum == expected && left == -want;
+         }
+         fn all_lengths(ps: &mut soa[P]) -> bool {
+             for n in 0..200 { if !once(ps, 0, n) || !once(ps, 7, n) { return false; } }
+             for n in 1000..1100 { if !once(ps, 0, n) || !once(ps, 3, n) { return false; } }
+             return once(ps, 0, ps.len) && once(ps, 1, ps.len) && once(ps, 50, 20);
+         }
+         fn inner(from: i32) -> i32 { let mut t = 0; parallel for i in from..100 { t += i; } return t; }
+         fn dot(a: &soa[P], b: &soa[P], scale: &f32) -> f32 {
+             let mut t: f32 = 0.0; parallel simd for i in 0..a.len { t += a[i].x * b[i].x * *scale; } return t;
+         }",
+        "let mut ps = soa[P; 5003]; let lengths = all_lengths(&mut ps);
+         let scale: f32 = 2.0; let pair = P { x: 3.0, n: 4, on: true }; let view = &scale;
+         parallel simd for i in 0..ps.len { ps[i].x = i as f32 * scale; ps[i].n = i as i32 + pair.n; ps[i].on = pair.on; }
+         let mut sum: f32 = 1.0; let mut n = 5; let mut product = 1; let mut on = 0;
+         parallel simd for p in &ps { sum += p.x * 0.5; n -= p.n; on += p.on as i32; }
+         parallel for i in 0..20 { product *= -1 + 3 * (i == 3) as i32; }
+         let mut nested = 0; parallel for i in 0..100 { nested += inner(-3 as i32); }
+         let mut skipped = 0; parallel for i in 0..300 { if i % 3 == 0 { continue; } skipped += 1; }
+         let mut own = 0.0; parallel for i in 0..70 { let mut t = soa[P; 9]; t[i % 9].x = 1.0; for p in &t { own += p.x as f64; } }
+         let mut unit = soa[P; 1000]; for p in unit { p.x = 1.0; } let twice = dot(&unit, &unit, &scale) + *view;
+         let mut zero = -0.0; parallel for i in 0..10 { zero += -0.0; }
+         let mut outer = 0; for p in &ps { if p.n > 14 { break; } parallel for i in 0..3 { outer += p.n; } }",
+        &[
+            "lengths",
+            "sum == 12512504.0 && on == 5003",
+            "n == 5 - 12512503 - 4 * 5003",
+            "product == 2 * -1",
+            "nested == 100 * (4950 - 6) && inner(100) == 0 && inner(200) == 0",
+            "skipped == 200 && own == 70.0",
+            "twice == 2002.0",
+            "1.0 / zero < 0.0",
+            "outer == 3 * (4 + 5 + 6 + 7 + 8 + 9 + 10 + 11 + 12 + 13 + 14)",
+        ],
+    );
+}
+
+#[test]
+fn long_parallel_loops_also_get_the_slow_cores() {
+    // Long loops call the slow cores in. Short ones in between make them arrive when there is nothing left to do.
+    all_true(
+        "long_loops",
+        "struct P { n: usize }
+         fn work(seed: usize) -> usize { let mut x = seed; for j in 0..3000 { x = (x * 31 + j) % 1000003; } return x; }",
+        "let mut ps = soa[P; 2000]; let mut total: usize = 0; let mut short: usize = 0;
+         for round in 0..30 {
+             parallel for i in 0..ps.len { let x = work(i + round); ps[i].n += x; total += x; }
+             for i in 0..20 { parallel for j in 0..100 { short += j; } }
+         }
+         let mut want: usize = 0; let mut stored: usize = 0;
+         parallel for i in 0..30 { for j in 0..ps.len { want += work(i + j); } }
+         for p in &ps { stored += p.n; }",
+        &["total == want && stored == want && want > 1000000", "short == 30 * 20 * 4950"],
+    );
+    let ir = llvm("long_loops_ir", "fn main() { parallel for i in 0..9 { } }");
+    assert!(ir.contains("call void @apx.rt.start(ptr @apx.rt.slow_worker, i64 0, i64 %slow)"));
+}
+
+#[test]
+fn thread_pool_survives_many_loops_and_pauses() {
+    // Back to back loops keep the threads watching, the pauses in between send them to sleep.
+    let code = run(
+        "pool_stress",
+        "struct P { n: usize }
+         fn main() -> i32 {
+             let mut ps = soa[P; 100]; let mut total: usize = 0; let mut noise = 0.5;
+             for round in 0..100000 {
+                 parallel for i in 0..ps.len { ps[i].n += i; total += 1; }
+                 if round % 1000 == 0 { for i in 0..300000 { noise = noise * 1.0000001 + 1e-9; } }
+             }
+             for i in 0..ps.len { if ps[i].n != i * 100000 { return 1; } }
+             if total != 10000000 || noise < 0.5 { return 2; }
+             return 0;
+         }",
+    );
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn parallel_sums_do_not_depend_on_the_number_of_threads() {
+    let src = "struct P { x: f32 }
+        fn main() {
+            let mut ps = soa[P; 100000]; for i in 0..ps.len { ps[i].x = 1.0 / (i + 1) as f32; }
+            let mut a: f32 = 0.0; parallel for p in &ps { a += p.x; } print(a as f64);
+            let mut b: f32 = 0.0; parallel simd for p in &ps { b += p.x; } print(b as f64);
+            let mut c: f32 = 0.0; for p in &ps { c += p.x; } print(c as f64);
+        }";
+    let exe = temp("threads.exe");
+    let output = apex("threads", "build", src, &["-o", exe.to_str().unwrap()]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let run = |affinity: &str| {
+        let output = Command::new("cmd").args(["/c", "start", "/b", "/wait", "/affinity", affinity]).arg(&exe).output();
+        String::from_utf8(output.unwrap().stdout).unwrap()
+    };
+    let one = run("1");
+    let sums: Vec<_> = one.lines().collect();
+    // The order of the additions does show, so the comparison below means something.
+    assert!(sums.len() == 3 && sums[0] != sums[2], "{sums:?}");
+    for affinity in ["3", "7", "FF"] {
+        assert_eq!(run(affinity), one, "{affinity}");
+    }
+    assert_eq!(String::from_utf8(Command::new(&exe).output().unwrap().stdout).unwrap(), one);
+}
+
+#[test]
+fn an_error_in_a_parallel_loop_is_reported_once() {
+    let src = "struct P { x: i32 } fn main() { let ps = soa[P; 10]; let mut t = 0; parallel for i in 0..5000 { t += ps[i].x; } }";
+    let output = apex("parallel_error", "run", src, &[]);
+    let text = stderr(&output);
+    assert_eq!(output.status.code(), Some(101), "{text}");
+    assert!(text.matches("error:").count() == 1 && text.contains("is out of range for length 10"), "{text}");
+}
+
+#[test]
+fn parallel_loops_vectorize_in_their_own_function() {
+    let src = SAMPLE.replace("simd for", "parallel simd for");
+    let ir = llvm("parallel_ir", &src);
+    let chunk = function(&ir, "define internal void @apx.update_particles.parallel.0(", "\n}");
+    assert!(chunk.contains("ptr noalias align 64 %particles.0.x") && chunk.contains("!llvm.loop !2"), "{chunk}");
+    assert!(!llvm("serial_ir", SAMPLE).contains("CreateThread"));
+    let out = temp("parallel.s");
+    let output = apex("parallel_asm", "build", &src, &["-o", out.to_str().unwrap()]);
+    assert!(output.status.success() && stderr(&output).is_empty(), "{}", stderr(&output));
+    let assembly = std::fs::read_to_string(out).unwrap();
+    let chunk = function(&assembly, "\napx.update_particles.parallel.0:", "-- End function");
+    assert!(chunk.lines().any(|l| l.contains("vfmadd") && l.contains("%ymm")), "{chunk}");
+}
+
+#[test]
+fn every_error_is_reported() {
+    let output = apex("many", "check", "fn main() { let a: i32 = 1.5; b = 2; }\nfn f() -> f32 { return 1; }", &[]);
+    assert_eq!(stderr(&output).matches("error: ").count(), 3, "{}", stderr(&output));
+    let output = apex("many_syntax", "check", "fn main() { let = 1; let b 2; }\nfn f( { }", &[]);
+    assert_eq!(stderr(&output).matches("error: ").count(), 3, "{}", stderr(&output));
+}
+
+#[test]
+fn readme_examples_work() {
+    let readme = include_str!("../README.md").replace("\r\n", "\n");
+    let examples: Vec<_> = readme.split("```rust\n").skip(1).map(|rest| rest.split("```").next().unwrap()).collect();
+    assert_eq!(examples.len(), 4);
+    for (i, example) in examples.into_iter().enumerate() {
+        let name = format!("readme{i}");
+        let output = apex(&name, if example.contains("fn main") { "run" } else { "check" }, example, &[]);
+        assert!(output.status.success() && stderr(&output).is_empty(), "{example}\n{}", stderr(&output));
+        let text = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
+        assert_eq!(
+            text.trim_end(),
+            ["100000", "1.5", &format!("{}: ok", temp("readme2.apx").display()), "256 1 5050"][i]
+        );
+    }
+}
+
+#[test]
+fn every_stage_can_be_shown() {
+    for (command, expected) in [
+        ("tokens", "Comptime\tcomptime"),
+        ("parse", "Program {"),
+        ("check", ": ok"),
+        ("emit-llvm", "define i32 @apx.f()"),
+        ("emit-asm", "\napx.f:"),
+    ] {
+        // No `main`, which only `build` and `run` need.
+        let output = apex("stages", command, "comptime let N = 21; fn f() -> i32 { return N * 2; }", &[]);
+        let text = String::from_utf8(output.stdout).unwrap().replace("\r\n", "\n");
+        assert!(output.status.success() && text.contains(expected), "{command}\n{text}");
+        if command == "emit-asm" {
+            assert!(text.contains("movl\t$42, %eax"), "{text}");
+        }
+    }
+    let out = temp("stages.txt");
+    let output = apex("stages_out", "emit-asm", "fn f() { }", &["-o", out.to_str().unwrap()]);
+    assert!(output.status.success() && std::fs::read_to_string(out).unwrap().contains("retq"));
+}
+
+#[test]
+fn typed_print_functions() {
+    let src = "fn main() { print_f32(0.1); print_f64(0.1 + 0.2); print_i64(-9000000000); print_i64(comptime { let mut t: i64 = 1; for i in 0..40 { t *= 2; } t }); }";
+    let output = apex("typed_print", "run", src, &[]);
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(text.lines().collect::<Vec<_>>(), ["0.1", "0.3", "-9000000000", "1099511627776"]);
+}
+
+#[test]
+fn command_line_errors() {
+    let output = apex("no_main", "run", "fn f() { }", &[]);
+    assert!(!output.status.success() && stderr(&output).contains("has no `main` function"), "{}", stderr(&output));
+    let output =
+        apex("bad_type", "build", "fn main() { let x: i32 = 1.5; }", &["-o", temp("never.exe").to_str().unwrap()]);
+    assert!(!output.status.success() && stderr(&output).contains("expected `i32`, found `f64`"), "{}", stderr(&output));
+    assert!(!temp("never.exe").exists());
+    let output = apex("no_out", "build", "fn main() { }", &[]);
+    assert!(!output.status.success() && stderr(&output).contains("usage:"), "{}", stderr(&output));
+    assert_eq!(run("exit_code", "fn main() -> i32 { return 42; }"), 42);
+}

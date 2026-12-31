@@ -1,0 +1,2065 @@
+//! Type checker and borrow checker. Lowers the AST to the typed IR.
+
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
+use std::rc::Rc;
+
+use crate::ast::{self, *};
+use crate::comptime::{self, Value};
+use crate::diagnostics::{Diagnostic, Span};
+use crate::ir::{Constant, *};
+
+/// `Err(None)` means that the cause has been reported already.
+pub type Result<T> = std::result::Result<T, Option<Diagnostic>>;
+
+pub fn err<T>(span: Span, message: impl Into<String>) -> Result<T> {
+    Err(Some(Diagnostic { message: message.into(), span }))
+}
+
+/// Finds every independent error: a statement with one is skipped, and names it would have declared are not reported
+/// again.
+pub fn check<'src>(program: &Program<'src>) -> std::result::Result<TypedModule<'src>, Vec<Diagnostic>> {
+    let mut globals = Globals {
+        program,
+        struct_ids: HashMap::new(),
+        structs: Vec::new(),
+        function_ids: HashMap::new(),
+        constant_ids: HashMap::new(),
+        signatures: program.functions.iter().map(|_| RefCell::default()).collect(),
+        bodies: program.functions.iter().map(|_| RefCell::default()).collect(),
+        constants: program.constants.iter().map(|_| RefCell::default()).collect(),
+        errors: RefCell::default(),
+    };
+
+    // Names first, so declaration order does not matter.
+    globals.struct_ids = globals.ids("struct", program.structs.iter().map(|s| s.name));
+    globals.function_ids = globals.ids("function", program.functions.iter().map(|f| f.name));
+    globals.constant_ids = globals.ids("constant", program.constants.iter().map(|c| c.name));
+    for f in &program.functions {
+        if printer(f.name.text).is_some() || Math::from_name(f.name.text).is_some() {
+            let message = format!("`{}` is built in and cannot be redefined", f.name.text);
+            globals.report(err::<()>(f.name.span, message));
+        }
+    }
+    for s in &program.structs {
+        if let Some(fields) = globals.report(globals.struct_fields(s)) {
+            globals.structs.push(StructDef { name: s.name.text, fields });
+        }
+    }
+    globals.stop_on_errors()?;
+    let finite = settle(globals.structs.len(), |id, finite| {
+        globals.structs[id].fields.iter().all(|f| !matches!(f.ty.base, Base::Struct(inner) if !finite[inner]))
+    });
+    for (s, finite) in program.structs.iter().zip(finite) {
+        if !finite {
+            globals.report(err::<()>(s.name.span, format!("struct `{}` contains itself", s.name.text)));
+        }
+    }
+    globals.stop_on_errors()?;
+
+    let constants: Vec<_> = (0..program.constants.len()).filter_map(|id| globals.constant(id).ok()).collect();
+    let bodies: Vec<_> = (0..program.functions.len()).filter_map(|id| globals.body(id).ok()).collect();
+    globals.stop_on_errors()?;
+
+    let vectorizable = settle(bodies.len(), |id, ok| {
+        let Body { function, facts } = &*bodies[id];
+        let borrows = function.params.iter().any(|p| p.noalias);
+        !borrows && !facts.not_vectorizable && facts.calls.iter().all(|&callee| ok[callee])
+    });
+    for &(callee, span) in bodies.iter().flat_map(|body| &body.facts.simd_calls) {
+        if !vectorizable[callee] {
+            let name = bodies[callee].function.name;
+            let why = "only functions without borrows, loops, `print` or recursion can";
+            globals.report(err::<()>(span, format!("`{name}` cannot run inside a `simd for`: {why}")));
+        }
+    }
+    globals.stop_on_errors()?;
+
+    let structs = globals.structs;
+    drop((globals.bodies, globals.constants));
+    let functions = bodies.into_iter().zip(vectorizable).map(|(body, vectorizable)| {
+        let function = Rc::into_inner(body).and_then(|body| Rc::into_inner(body.function));
+        TypedFunction { vectorizable, ..function.expect("nothing else keeps it once checking is done") }
+    });
+    Ok(TypedModule { structs, constants, functions: functions.collect() })
+}
+
+/// Marks each item once everything it depends on is marked. Items in a dependency cycle never are.
+fn settle(count: usize, ok: impl Fn(usize, &[bool]) -> bool) -> Vec<bool> {
+    let mut done = vec![false; count];
+    loop {
+        let next: Vec<bool> = (0..count).map(|i| ok(i, &done)).collect();
+        if next == done {
+            return done;
+        }
+        done = next;
+    }
+}
+
+struct Signature {
+    params: Vec<Ty>,
+    ret: Ty,
+}
+
+struct Body<'src> {
+    function: Rc<TypedFunction<'src>>,
+    facts: Facts,
+}
+
+/// Something that is checked when first needed. Constants can need functions, and functions need constants.
+#[derive(Default)]
+enum Progress<T> {
+    #[default]
+    Waiting,
+    Working,
+    Done(Rc<T>),
+    Failed,
+}
+
+struct Globals<'p, 'src> {
+    program: &'p Program<'src>,
+    struct_ids: HashMap<&'src str, StructId>,
+    structs: Vec<StructDef<'src>>,
+    function_ids: HashMap<&'src str, FunctionId>,
+    constant_ids: HashMap<&'src str, ConstantId>,
+    signatures: Vec<RefCell<Progress<Signature>>>,
+    bodies: Vec<RefCell<Progress<Body<'src>>>>,
+    constants: Vec<RefCell<Progress<Constant<'src>>>>,
+    errors: RefCell<Vec<Diagnostic>>,
+}
+
+impl<'src> comptime::Source<'src> for Globals<'_, 'src> {
+    fn function(&self, id: FunctionId) -> Result<Rc<TypedFunction<'src>>> {
+        Ok(self.body(id)?.function.clone())
+    }
+
+    fn constant(&self, id: ConstantId) -> Result<Rc<Constant<'src>>> {
+        self.constant(id)
+    }
+
+    fn fields(&self, id: StructId) -> &[FieldDef<'src>] {
+        &self.structs[id].fields
+    }
+}
+
+impl<'src> Globals<'_, 'src> {
+    fn report<T>(&self, result: Result<T>) -> Option<T> {
+        match result {
+            Ok(value) => return Some(value),
+            Err(Some(e)) => self.errors.borrow_mut().push(e),
+            Err(None) => {}
+        }
+        None
+    }
+
+    fn stop_on_errors(&self) -> std::result::Result<(), Vec<Diagnostic>> {
+        let mut errors = self.errors.take();
+        errors.sort_by_key(|e| e.span.start);
+        if errors.is_empty() { Ok(()) } else { Err(errors) }
+    }
+
+    fn ids(&self, what: &str, names: impl Iterator<Item = Name<'src>>) -> HashMap<&'src str, usize> {
+        let mut ids = HashMap::new();
+        for (id, name) in names.enumerate() {
+            if ids.insert(name.text, id).is_some() {
+                self.report(err::<()>(name.span, format!("{what} `{}` is defined twice", name.text)));
+            }
+        }
+        ids
+    }
+
+    fn once<T>(
+        &self,
+        cell: &RefCell<Progress<T>>,
+        name: Name<'src>,
+        work: impl FnOnce() -> Result<T>,
+    ) -> Result<Rc<T>> {
+        match &*cell.borrow() {
+            Progress::Done(value) => return Ok(value.clone()),
+            Progress::Failed => return Err(None),
+            Progress::Working => return err(name.span, format!("computing `{}` needs `{0}` itself", name.text)),
+            Progress::Waiting => {}
+        }
+        cell.replace(Progress::Working);
+        let value = self.report(work()).map(Rc::new);
+        cell.replace(value.clone().map_or(Progress::Failed, Progress::Done));
+        value.ok_or(None)
+    }
+
+    fn body(&self, id: FunctionId) -> Result<Rc<Body<'src>>> {
+        let f = &self.program.functions[id];
+        self.once(&self.bodies[id], f.name, || {
+            let signature = self.signature(id)?;
+            let (function, facts) = Checker::new(self, f.comptime, Some(signature.ret)).function(f, &signature)?;
+            Ok(Body { function: Rc::new(function), facts })
+        })
+    }
+
+    fn constant(&self, id: ConstantId) -> Result<Rc<Constant<'src>>> {
+        let ast::Constant { name, ty, value } = &self.program.constants[id];
+        self.once(&self.constants[id], *name, || {
+            let declared = ty.as_ref().map(|ty| self.resolve(ty)).transpose()?;
+            let (ty, value) = self.compute(value, declared, &format!("`{}`", name.text))?;
+            Ok(Constant { name: name.text, ty, value })
+        })
+    }
+
+    /// Checks an expression that stands outside any function, and runs it.
+    fn compute(&self, e: &Expr<'src>, want: Option<Ty>, what: &str) -> Result<(Ty, Value)> {
+        let mut checker = Checker::new(self, true, None);
+        let mut typed = match &e.kind {
+            ExprKind::Comptime(block) => {
+                let (ty, value) = self.compute_block(block, want, Vec::new(), e.span)?;
+                if let Some(want) = want {
+                    self.convert(TypedExpr { kind: TypedExprKind::Bool(true), ty, span: e.span }, want)?;
+                }
+                return Ok((ty, value));
+            }
+            ExprKind::Call(name, args) if self.function_ids.contains_key(name.text) => {
+                checker.call(*name, args, e.span, true)?
+            }
+            _ => checker.expr(e, want)?,
+        };
+        if let Some(want) = want {
+            typed = self.convert(typed, want)?;
+        }
+        let ty = typed.ty;
+        if ty.by != By::Value || ty.base == Base::Nothing {
+            return err(e.span, format!("a constant needs a value, not {}", self.show(ty)));
+        }
+        Ok((ty, self.run(checker.locals, vec![TypedStmt::Return(Some(typed))], ty, what)?))
+    }
+
+    /// `outside` has the names around the block, which it cannot use.
+    fn compute_block(
+        &self,
+        block: &Block<'src>,
+        hint: Option<Ty>,
+        outside: Vec<(&'src str, Binding)>,
+        span: Span,
+    ) -> Result<(Ty, Value)> {
+        let Some((Stmt { kind: StmtKind::Value(last), .. }, stmts)) = block.split_last() else {
+            return err(span, "a `comptime` block must end with a value, without a `;` after it");
+        };
+        let mut checker = Checker::new(self, true, None);
+        checker.scope = outside;
+        let mut body = checker.stmts(stmts);
+        if checker.failed {
+            return Err(None);
+        }
+        let typed = match checker.whole_soa(last)? {
+            Some(soa) => soa,
+            None => checker.expr(last, hint)?,
+        };
+        let ty = typed.ty;
+        if ty.by != By::Value || ty.base == Base::Nothing {
+            return err(last.span, format!("a `comptime` block needs a value, not {}", self.show(ty)));
+        }
+        body.push(TypedStmt::Return(Some(typed)));
+        Ok((ty, self.run(checker.locals, body, ty, "this block")?))
+    }
+
+    fn run(&self, locals: Vec<Local<'src>>, body: Vec<TypedStmt>, ret: Ty, what: &str) -> Result<Value> {
+        let params = Vec::new();
+        let function = TypedFunction { name: "", comptime: true, params, ret, locals, body, vectorizable: false };
+        comptime::run(self, function).map_err(|e| {
+            e.map(|e| Diagnostic { message: format!("cannot compute {what} at compile time: {}", e.message), ..e })
+        })
+    }
+
+    /// Writes a computed value, but not a `soa`, back into the program.
+    fn literal(&self, value: Value, ty: Ty, span: Span) -> TypedExpr {
+        let kind = match (value, ty.base) {
+            (Value::Int(n), _) => TypedExprKind::Int(n),
+            (Value::Float(n), _) => TypedExprKind::Float(n),
+            (Value::Bool(b), _) => TypedExprKind::Bool(b),
+            (Value::Struct(values), Base::Struct(id)) => {
+                let fields = values.into_iter().zip(&self.structs[id].fields).enumerate();
+                TypedExprKind::Struct(fields.map(|(i, (value, f))| (i, self.literal(value, f.ty, span))).collect())
+            }
+            _ => unreachable!("callers only pass numbers, `bool`s and structs"),
+        };
+        TypedExpr { kind, ty, span }
+    }
+
+    fn struct_fields(&self, s: &Struct<'src>) -> Result<Vec<FieldDef<'src>>> {
+        no_duplicates(s.fields.iter().map(|f| f.name), "field")?;
+        s.fields
+            .iter()
+            .map(|f| Ok(FieldDef { name: f.name.text, ty: self.plain_type(&f.ty, "a struct field")? }))
+            .collect()
+    }
+
+    fn signature(&self, id: FunctionId) -> Result<Rc<Signature>> {
+        let f = &self.program.functions[id];
+        self.once(&self.signatures[id], f.name, || {
+            no_duplicates(f.params.iter().map(|p| p.name), "parameter")?;
+            let mut params = Vec::new();
+            for p in &f.params {
+                let ty = self.resolve(&p.ty)?;
+                if matches!(ty, Ty { base: Base::Soa { .. }, by: By::Value }) {
+                    return err(p.ty.span, "a `soa` parameter must be borrowed; use `&soa[...]` or `&mut soa[...]`");
+                }
+                params.push(ty);
+            }
+            let ret = match &f.ret {
+                // How a lookup table gets from its `comptime fn` into a `comptime let`.
+                Some(ty @ Type { kind: TypeKind::Soa { len, .. }, .. }) if f.comptime => match len {
+                    Some(_) => self.resolve(ty)?,
+                    None => return err(ty.span, "a `soa` return value needs a length, as in `soa[T; 100]`"),
+                },
+                Some(ty) => self.plain_type(ty, "a return value")?,
+                None => Ty::value(Base::Nothing),
+            };
+            if f.name.text == "main" && !(params.is_empty() && matches!(ret.base, Base::I32 | Base::Nothing)) {
+                return err(f.name.span, "`main` must take no parameters and return `i32` or nothing");
+            }
+            Ok(Signature { params, ret })
+        })
+    }
+
+    /// Borrows stay out of fields and return values, so they can never outlive what they point to.
+    fn plain_type(&self, ty: &Type<'src>, what: &str) -> Result<Ty> {
+        if matches!(ty.kind, TypeKind::Ref { .. } | TypeKind::Soa { .. }) {
+            return err(ty.span, format!("{what} cannot be a borrow or a `soa`"));
+        }
+        self.resolve(ty)
+    }
+
+    fn resolve(&self, ty: &Type<'src>) -> Result<Ty> {
+        Ok(Ty::value(match &ty.kind {
+            TypeKind::I32 => Base::I32,
+            TypeKind::I64 => Base::I64,
+            TypeKind::Usize => Base::Usize,
+            TypeKind::F32 => Base::F32,
+            TypeKind::F64 => Base::F64,
+            TypeKind::Bool => Base::Bool,
+            TypeKind::Struct(name) => match self.struct_ids.get(name) {
+                Some(&id) => Base::Struct(id),
+                None => return err(ty.span, format!("unknown type `{name}`")),
+            },
+            TypeKind::Soa { element, len } => return self.soa(element, len.as_deref()),
+            TypeKind::Ref { mutable, target } => {
+                let target_ty = self.resolve(target)?;
+                if target_ty.by != By::Value {
+                    return err(ty.span, "a borrow of a borrow is not supported");
+                }
+                return Ok(Ty { base: target_ty.base, by: if *mutable { By::Mut } else { By::Shared } });
+            }
+        }))
+    }
+
+    fn soa(&self, element: &Type<'src>, len: Option<&Expr<'src>>) -> Result<Ty> {
+        let ty = self.resolve(element)?;
+        let Ty { base: Base::Struct(id), by: By::Value } = ty else {
+            return err(element.span, format!("a `soa` holds structs, and {} is not one", self.show(ty)));
+        };
+        if let Some(f) = self.structs[id].fields.iter().find(|f| !f.ty.is_scalar()) {
+            let (name, field, ty) = (self.structs[id].name, f.name, self.show(f.ty));
+            return err(element.span, format!("a `soa` struct needs scalar fields, but `{name}.{field}` is {ty}"));
+        }
+        let len = match len {
+            None => None,
+            Some(e) => match self.length(e)? {
+                // Far beyond any real memory, and small enough that sizes in bytes cannot overflow.
+                n if (1..=1 << 48).contains(&n) => Some(n as u64),
+                n => return err(e.span, format!("the length of a `soa` must be from 1 to 2^48, not {n}")),
+            },
+        };
+        Ok(Ty::value(Base::Soa { element: id, len }))
+    }
+
+    /// Arithmetic here is exact, not limited to the size of an integer type.
+    fn length(&self, e: &Expr<'src>) -> Result<i128> {
+        let value = match &e.kind {
+            ExprKind::Int(n) => Some(*n as i128),
+            ExprKind::Unary(UnaryOp::Neg, x) => self.length(x)?.checked_neg(),
+            ExprKind::Binary(op, l, r) => {
+                let (l, r) = (self.length(l)?, self.length(r)?);
+                match op {
+                    BinaryOp::Add => l.checked_add(r),
+                    BinaryOp::Sub => l.checked_sub(r),
+                    BinaryOp::Mul => l.checked_mul(r),
+                    BinaryOp::Div => l.checked_div(r),
+                    BinaryOp::Rem => l.checked_rem(r),
+                    BinaryOp::Shl => {
+                        u32::try_from(r).ok().and_then(|r| 2i128.checked_pow(r)).and_then(|p| l.checked_mul(p))
+                    }
+                    _ => return err(e.span, "the length of a `soa` must be a constant integer"),
+                }
+            }
+            ExprKind::Var(name) if !self.constant_ids.contains_key(name) => {
+                return err(e.span, "the length of a `soa` must be a constant integer");
+            }
+            ExprKind::Var(_)
+            | ExprKind::Field(..)
+            | ExprKind::Call(..)
+            | ExprKind::Cast(..)
+            | ExprKind::Comptime(_) => match self.compute(e, None, "this length")? {
+                (_, Value::Int(n)) => Some(n),
+                _ => return err(e.span, "the length of a `soa` must be a constant integer"),
+            },
+            _ => return err(e.span, "the length of a `soa` must be a constant integer"),
+        };
+        value.map_or_else(|| err(e.span, "this constant cannot be computed"), Ok)
+    }
+
+    /// The only implicit conversions: `&mut T` to `&T`, and a borrowed `soa[T; N]` to `soa[T]`.
+    fn convert(&self, e: TypedExpr, want: Ty) -> Result<TypedExpr> {
+        let same_base = match (e.ty.base, want.base) {
+            (Base::Soa { element: a, .. }, Base::Soa { element: b, len: None }) => a == b,
+            (a, b) => a == b,
+        };
+        if same_base && (e.ty.by == want.by || (e.ty.by, want.by) == (By::Mut, By::Shared)) {
+            return Ok(TypedExpr { ty: want, ..e });
+        }
+        let hint = match (e.ty.by, want.by) {
+            _ if e.ty.is_numeric() && want.is_numeric() => "; convert it with `as`",
+            (By::Value, By::Shared) if same_base => "; borrow it with `&`",
+            (_, By::Mut) if same_base => "; borrow it with `&mut`",
+            (_, By::Value) if same_base => "; read it with `*`",
+            _ => "",
+        };
+        err(e.span, format!("expected {}, found {}{hint}", self.show(want), self.show(e.ty)))
+    }
+
+    /// For error messages, with backticks.
+    fn show(&self, ty: Ty) -> String {
+        let base = match ty.base {
+            Base::Nothing => return "nothing".into(),
+            Base::I32 => "i32".into(),
+            Base::I64 => "i64".into(),
+            Base::Usize => "usize".into(),
+            Base::F32 => "f32".into(),
+            Base::F64 => "f64".into(),
+            Base::Bool => "bool".into(),
+            Base::Struct(id) => self.structs[id].name.to_string(),
+            Base::Soa { element, len: None } => format!("soa[{}]", self.structs[element].name),
+            Base::Soa { element, len: Some(n) } => format!("soa[{}; {n}]", self.structs[element].name),
+        };
+        let by = match ty.by {
+            By::Value => "",
+            By::Shared => "&",
+            By::Mut => "&mut ",
+        };
+        format!("`{by}{base}`")
+    }
+}
+
+/// Whether this is a built-in function that prints, and the type it insists on, if any.
+fn printer(name: &str) -> Option<Option<Ty>> {
+    match name {
+        "print" => Some(None),
+        "print_f32" => Some(Some(Ty::value(Base::F32))),
+        "print_f64" => Some(Some(Ty::value(Base::F64))),
+        "print_i64" => Some(Some(Ty::value(Base::I64))),
+        _ => None,
+    }
+}
+
+fn no_duplicates<'src>(names: impl Iterator<Item = Name<'src>>, what: &str) -> Result<()> {
+    let mut seen = Vec::new();
+    for name in names {
+        if seen.contains(&name.text) {
+            return err(name.span, format!("{what} `{}` appears twice", name.text));
+        }
+        seen.push(name.text);
+    }
+    Ok(())
+}
+
+/// What a name in scope refers to.
+#[derive(Clone)]
+enum Binding {
+    Local(LocalId),
+    /// `p` in `for p in particles`: element `index` of `soa`.
+    Element {
+        soa: Place,
+        index: LocalId,
+        mutable: bool,
+    },
+    /// Its declaration had an error, so uses of it say nothing.
+    Broken,
+    /// A variable outside the `comptime` block being checked.
+    Runtime,
+}
+
+/// Whether a place can be changed, and if not, why.
+#[derive(Clone, Copy, PartialEq)]
+enum Lock {
+    Open,
+    NotMut,
+    SharedBorrow,
+}
+
+struct Target {
+    place: Place,
+    /// The variable whose borrows guard this place. For `p.x` that is `p`, though the memory belongs to the `soa`.
+    owner: LocalId,
+    lock: Lock,
+}
+
+impl Target {
+    /// Follows a borrow, so `p.x` works for `p: &mut Particle`.
+    fn deref(&mut self) {
+        if self.place.ty.by != By::Value {
+            self.lock = if self.place.ty.by == By::Mut { Lock::Open } else { Lock::SharedBorrow };
+            self.place.ty.by = By::Value;
+            self.place.path.push(Step::Deref);
+        }
+    }
+}
+
+/// An active borrow. Lasts to the end of the call, or of the block when a `let` or loop holds it.
+// shortcut: block-scoped like early Rust, end borrows at their last use if the extra `{ }` gets annoying.
+struct Loan<'src> {
+    owner: LocalId,
+    mutable: bool,
+    /// `None` for a borrow passed straight to a call.
+    holder: Option<&'src str>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Access {
+    Use,
+    Change,
+    Borrow,
+    BorrowMut,
+}
+
+/// State of a `simd for` or `parallel for` being checked. Its passes may run at the same time, so they must not get in
+/// each other's way.
+struct Lanes {
+    parallel: bool,
+    simd: bool,
+    index: LocalId,
+    /// Locals from here on belong to one pass of the loop.
+    first_local: LocalId,
+    /// `loop_depth` directly inside.
+    depth: usize,
+    reads: Vec<Read>,
+    /// Outer `soa`s that are written at the loop's own index.
+    writes: Vec<LocalId>,
+    reductions: Vec<Reduction>,
+    captures: BTreeSet<LocalId>,
+}
+
+struct Read {
+    local: LocalId,
+    span: Span,
+    /// Set when only `soa[index]` is read, for a plain variable `index`.
+    index: Option<LocalId>,
+}
+
+impl Lanes {
+    /// For error messages: the loop, and what its passes are spread over.
+    fn names(&self) -> (&'static str, &'static str) {
+        match (self.parallel, self.simd) {
+            (true, true) => ("`parallel simd for`", "thread"),
+            (true, false) => ("`parallel for`", "thread"),
+            _ => ("`simd for`", "lane"),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Facts {
+    /// Has a loop, a new `soa` or a `print`.
+    not_vectorizable: bool,
+    calls: Vec<FunctionId>,
+    simd_calls: Vec<(FunctionId, Span)>,
+}
+
+struct Checker<'g, 'p, 'src> {
+    globals: &'g Globals<'p, 'src>,
+    /// Checking code that runs at compile time.
+    comptime: bool,
+    /// `None` outside functions, where there is nothing to return from.
+    ret: Option<Ty>,
+    locals: Vec<Local<'src>>,
+    scope: Vec<(&'src str, Binding)>,
+    loans: Vec<Loan<'src>>,
+    loop_depth: usize,
+    /// Enclosing `simd` and `parallel` loops, outermost first.
+    lanes: Vec<Lanes>,
+    facts: Facts,
+    failed: bool,
+}
+
+impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
+    fn new(globals: &'g Globals<'p, 'src>, comptime: bool, ret: Option<Ty>) -> Self {
+        Checker {
+            globals,
+            comptime,
+            ret,
+            locals: Vec::new(),
+            scope: Vec::new(),
+            loans: Vec::new(),
+            loop_depth: 0,
+            lanes: Vec::new(),
+            facts: Facts::default(),
+            failed: false,
+        }
+    }
+
+    fn function(mut self, f: &Function<'src>, signature: &Signature) -> Result<(TypedFunction<'src>, Facts)> {
+        for (p, &ty) in f.params.iter().zip(&signature.params) {
+            self.declare(p.name.text, ty, false);
+        }
+        let body = self.block(&f.body);
+        if self.failed {
+            return Err(None);
+        }
+        if signature.ret.base != Base::Nothing && !always_returns(&body) {
+            let ret = self.globals.show(signature.ret);
+            return err(
+                f.name.span,
+                format!("`{}` must return {ret}, but can reach its end without a `return`", f.name.text),
+            );
+        }
+        let params = signature
+            .params
+            .iter()
+            .map(|ty| Param { noalias: ty.by != By::Value, readonly: ty.by == By::Shared })
+            .collect();
+        let function = TypedFunction {
+            name: f.name.text,
+            comptime: f.comptime,
+            params,
+            ret: signature.ret,
+            locals: self.locals,
+            body,
+            vectorizable: false,
+        };
+        Ok((function, self.facts))
+    }
+
+    fn new_local(&mut self, name: &'src str, ty: Ty, mutable: bool) -> LocalId {
+        self.locals.push(Local { name, ty, mutable, constant: None });
+        self.locals.len() - 1
+    }
+
+    fn declare(&mut self, name: &'src str, ty: Ty, mutable: bool) -> LocalId {
+        let id = self.new_local(name, ty, mutable);
+        self.scope.push((name, Binding::Local(id)));
+        id
+    }
+
+    // ---- Borrows ----
+
+    /// Fails if a borrow that is still active forbids this access. `index` is for `Read`.
+    fn access(&mut self, owner: LocalId, how: Access, index: Option<LocalId>, span: Span) -> Result<()> {
+        let exclusive = matches!(how, Access::Change | Access::BorrowMut);
+        if let Some(loan) = self.loans.iter().find(|l| l.owner == owner && (exclusive || l.mutable)) {
+            let name = self.locals[owner].name;
+            let what = match how {
+                Access::Use => format!("use `{name}`"),
+                Access::Change => format!("change `{name}`"),
+                Access::Borrow => format!("borrow `{name}`"),
+                Access::BorrowMut => format!("borrow `{name}` as mutable"),
+            };
+            let state = if loan.mutable { "mutably borrowed" } else { "borrowed" };
+            let by = loan.holder.map_or("earlier in this call".into(), |h| format!("by `{h}`"));
+            return err(span, format!("cannot {what}: it is already {state} {by}"));
+        }
+        if !exclusive && self.locals[owner].constant.is_none() {
+            self.lanes.iter_mut().for_each(|lanes| lanes.reads.push(Read { local: owner, span, index }));
+        }
+        Ok(())
+    }
+
+    fn lend(&mut self, target: &Target, mutable: bool, holder: Option<&'src str>, span: Span) -> Result<()> {
+        let how = if mutable { Access::BorrowMut } else { Access::Borrow };
+        self.access(target.owner, how, plain_index(&target.place), span)?;
+        self.loans.push(Loan { owner: target.owner, mutable, holder });
+        Ok(())
+    }
+
+    fn require_unlocked(&self, target: &Target, span: Span) -> Result<()> {
+        let name = self.locals[target.owner].name;
+        match target.lock {
+            Lock::Open => Ok(()),
+            Lock::NotMut => err(span, format!("cannot change `{name}`: only `let mut` variables can change")),
+            Lock::SharedBorrow => err(span, format!("cannot change `{name}`: it is an immutable `&` borrow")),
+        }
+    }
+
+    /// A mutable borrow taken inside a `simd` or `parallel` loop must be of something that belongs to one pass.
+    fn require_unshared(&self, target: &Target, span: Span, hint: &str) -> Result<()> {
+        let Some(lanes) = self.lanes.iter().find(|lanes| target.owner < lanes.first_local) else { return Ok(()) };
+        let (name, (which, each)) = (self.locals[target.owner].name, lanes.names());
+        err(span, format!("cannot borrow `{name}` as mutable inside a {which}: every {each} would share it{hint}"))
+    }
+
+    fn borrow(&mut self, e: &Expr<'src>, mutable: bool, span: Span) -> Result<TypedExpr> {
+        if !is_place(e) {
+            return err(e.span, "only a variable or a field can be borrowed");
+        }
+        let mut target = self.place(e)?;
+        target.deref();
+        if let Some(Step::Element(_)) = target.place.path.last() {
+            return err(e.span, "a whole `soa` element cannot be borrowed: its fields are in separate columns");
+        }
+        if mutable {
+            self.require_unlocked(&target, e.span)?;
+            self.require_unshared(&target, span, "")?;
+        }
+        self.lend(&target, mutable, None, span)?;
+        let ty = Ty { base: target.place.ty.base, by: if mutable { By::Mut } else { By::Shared } };
+        Ok(TypedExpr { kind: TypedExprKind::Borrow(target.place), ty, span })
+    }
+
+    // ---- Statements ----
+
+    fn block(&mut self, stmts: &Block<'src>) -> Vec<TypedStmt> {
+        let (scope, loans) = (self.scope.len(), self.loans.len());
+        let body = self.stmts(stmts);
+        self.scope.truncate(scope);
+        self.loans.truncate(loans);
+        body
+    }
+
+    fn stmts(&mut self, stmts: &[Stmt<'src>]) -> Vec<TypedStmt> {
+        let mut body = Vec::new();
+        for s in stmts {
+            let (scope, loans) = (self.scope.len(), self.loans.len());
+            let checked = self.stmt(s);
+            if checked.is_err() {
+                self.failed = true;
+                self.scope.truncate(scope);
+                self.loans.truncate(loans);
+                if let StmtKind::Let { name, .. } = &s.kind {
+                    self.scope.push((name.text, Binding::Broken));
+                }
+            }
+            body.extend(self.globals.report(checked));
+        }
+        body
+    }
+
+    /// Whether the innermost enclosing loop is a `simd for`. No loop can be inside one.
+    fn in_simd(&self) -> bool {
+        self.lanes.last().is_some_and(|lanes| lanes.simd)
+    }
+
+    fn forbidden_in_lanes(&self, kind: &StmtKind) -> Option<&'static str> {
+        let lanes = self.lanes.last()?;
+        match kind {
+            StmtKind::Return(_) if !lanes.simd => {
+                Some("`return` is not allowed inside a `parallel for`: the other threads would carry on")
+            }
+            StmtKind::Break if !lanes.simd && lanes.depth == self.loop_depth => {
+                Some("`break` is not allowed inside a `parallel for`: the other threads would carry on")
+            }
+            StmtKind::For { parallel: true, .. } if !lanes.simd => {
+                Some("a `parallel for` cannot be inside another one; keep the outer one")
+            }
+            _ if !lanes.simd => None,
+            StmtKind::Return(_) => Some("`return` is not allowed inside a `simd for`: all lanes must finish together"),
+            StmtKind::Break => Some("`break` is not allowed inside a `simd for`: all lanes must finish together"),
+            StmtKind::Continue => Some("`continue` is not allowed inside a `simd for`; use an `if` instead"),
+            StmtKind::While { .. } | StmtKind::For { .. } => {
+                Some("a loop is not allowed inside a `simd for`; put `simd` on the innermost loop")
+            }
+            _ => None,
+        }
+    }
+
+    fn stmt(&mut self, s: &Stmt<'src>) -> Result<TypedStmt> {
+        if let Some(message) = self.forbidden_in_lanes(&s.kind) {
+            return err(s.span, message);
+        }
+        let loans = self.loans.len();
+        let stmt = match &s.kind {
+            // Keeps its borrows when it stores one.
+            StmtKind::Let { mutable, name, ty, value } => return self.let_stmt(*mutable, *name, ty.as_ref(), value),
+            StmtKind::Assign { target, op, value } => self.assign(target, *op, value)?,
+            StmtKind::Expr(e) => TypedStmt::Expr(self.expr(e, None)?),
+            StmtKind::Return(value) => {
+                let Some(ret) = self.ret else {
+                    return err(s.span, "a `comptime` block has no `return`; end it with its value instead");
+                };
+                match value {
+                    None if ret.base == Base::Nothing => TypedStmt::Return(None),
+                    None => return err(s.span, format!("this function must return {}", self.globals.show(ret))),
+                    Some(e) if ret.base == Base::Nothing => {
+                        return err(e.span, "this function has no return type, so `return` cannot have a value");
+                    }
+                    Some(e) => TypedStmt::Return(Some(self.return_value(e, ret)?)),
+                }
+            }
+            StmtKind::Value(_) => unreachable!("only at the end of a `comptime` block, and handled there"),
+            StmtKind::If { cond, then, otherwise } => TypedStmt::If {
+                cond: self.expr_of(cond, Ty::BOOL)?,
+                then: self.block(then),
+                otherwise: self.block(otherwise),
+            },
+            StmtKind::While { cond, body } => {
+                TypedStmt::While { cond: self.expr_of(cond, Ty::BOOL)?, body: self.loop_body(body) }
+            }
+            StmtKind::For { parallel: true, .. } if self.comptime => {
+                return err(s.span, "`parallel for` cannot run at compile time");
+            }
+            StmtKind::For { parallel, simd, var, iter, body } => self.for_stmt(*parallel, *simd, *var, iter, body)?,
+            StmtKind::Break | StmtKind::Continue if self.loop_depth == 0 => {
+                return err(s.span, "`break` and `continue` only work inside a loop");
+            }
+            StmtKind::Break => TypedStmt::Break,
+            StmtKind::Continue => TypedStmt::Continue,
+        };
+        self.loans.truncate(loans);
+        Ok(stmt)
+    }
+
+    /// The value of a variable that holds a `soa`, for the few places where one can be handed over.
+    fn whole_soa(&mut self, e: &Expr<'src>) -> Result<Option<TypedExpr>> {
+        let ExprKind::Var(_) = e.kind else { return Ok(None) };
+        let target = self.place(e)?;
+        let ty = target.place.ty;
+        if ty.by != By::Value || !matches!(ty.base, Base::Soa { .. }) {
+            return Ok(None);
+        }
+        self.access(target.owner, Access::Use, None, e.span)?;
+        Ok(Some(TypedExpr { kind: TypedExprKind::Load(target.place), ty, span: e.span }))
+    }
+
+    fn return_value(&mut self, e: &Expr<'src>, ret: Ty) -> Result<TypedExpr> {
+        // Only a `comptime fn` can have such a return type.
+        if !matches!(ret.base, Base::Soa { .. }) {
+            return self.expr_of(e, ret);
+        }
+        match self.whole_soa(e)? {
+            Some(soa) => self.globals.convert(soa, ret),
+            None => err(e.span, "return a `soa` by naming the local variable that holds it"),
+        }
+    }
+
+    fn loop_body(&mut self, body: &Block<'src>) -> Vec<TypedStmt> {
+        self.facts.not_vectorizable = true;
+        self.loop_depth += 1;
+        let body = self.block(body);
+        self.loop_depth -= 1;
+        body
+    }
+
+    fn let_stmt(
+        &mut self,
+        mutable: bool,
+        name: Name<'src>,
+        ty: Option<&Type<'src>>,
+        value: &Expr<'src>,
+    ) -> Result<TypedStmt> {
+        let loans = self.loans.len();
+        let declared = ty.map(|ty| self.globals.resolve(ty)).transpose()?;
+        if let (Some(ty), Some(Ty { base: Base::Soa { len: None, .. }, by: By::Value })) = (ty, declared) {
+            return err(ty.span, "a `soa` variable needs a length, as in `soa[T; 100]`");
+        }
+        let mut typed = if let ExprKind::Soa { element, len } = &value.kind {
+            if self.in_simd() {
+                return err(value.span, "a `soa` cannot be created inside a `simd for`");
+            }
+            self.facts.not_vectorizable = true;
+            TypedExpr { kind: TypedExprKind::Soa, ty: self.globals.soa(element, Some(len))?, span: value.span }
+        } else {
+            self.expr(value, declared)?
+        };
+        if let Some(declared) = declared {
+            typed = self.globals.convert(typed, declared)?;
+        }
+        if typed.ty.base == Base::Nothing {
+            return err(value.span, "this call returns nothing, so there is no value to store");
+        }
+        if typed.ty.by == By::Value {
+            self.loans.truncate(loans);
+        }
+        for loan in &mut self.loans[loans..] {
+            loan.holder = Some(name.text);
+        }
+        let local = self.declare(name.text, typed.ty, mutable);
+        Ok(TypedStmt::Let { local, value: typed })
+    }
+
+    fn assign(&mut self, target: &Expr<'src>, op: Option<BinaryOp>, value: &Expr<'src>) -> Result<TypedStmt> {
+        if !is_place(target) {
+            return err(target.span, "cannot assign to this; the left side must be a variable, a field or an element");
+        }
+        let left = self.place(target)?;
+        let ty = left.place.ty;
+        if ty.by != By::Value {
+            return err(target.span, "a borrow cannot be pointed at something else; write `*name` to change its value");
+        }
+        if matches!(ty.base, Base::Soa { .. }) {
+            return err(target.span, "a whole `soa` cannot be assigned; assign its elements instead");
+        }
+        self.require_unlocked(&left, target.span)?;
+        if op.is_some() && !ty.is_numeric() {
+            return err(target.span, format!("this operator needs a number, not {}", self.globals.show(ty)));
+        }
+        let value = self.expr_of(value, ty)?;
+        self.access(left.owner, Access::Change, None, target.span)?;
+        let reduction = self.lane_write(&left, op, target.span)?;
+        Ok(TypedStmt::Assign { target: left.place, op, value, reduction })
+    }
+
+    /// Each pass of a `simd` or `parallel` loop may only write its own data or take part in a reduction. True when the
+    /// operation is a reduction across vector lanes.
+    fn lane_write(&mut self, target: &Target, op: Option<BinaryOp>, span: Span) -> Result<bool> {
+        let name = self.locals[target.owner].name;
+        let mut across_lanes = false;
+        for lanes in self.lanes.iter_mut().filter(|lanes| target.owner < lanes.first_local) {
+            let (which, each) = lanes.names();
+            if let Some(Step::Element(index) | Step::Column { index, .. }) = target.place.path.last() {
+                if lanes.parallel {
+                    if plain_index(&target.place) != Some(lanes.index) {
+                        let rule = "a thread may only write the element at the loop's own index";
+                        return err(span, format!("this could write to `{name}` from two threads at once: {rule}"));
+                    }
+                    lanes.writes.push(target.owner);
+                    continue;
+                }
+                // The index has to use something that differs per lane. Two lanes can still meet on one element
+                // (`a[i / 2]`), so code generation must leave LLVM's own dependence check on.
+                let inside = |s: &Span| index.span.start <= s.start && s.end <= index.span.end;
+                if lanes.reads.iter().any(|r| r.local >= lanes.first_local && inside(&r.span)) {
+                    continue;
+                }
+                let fix = "add it up in a `let mut` variable and store that after the loop";
+                return err(span, format!("every {each} of this {which} writes the same element of `{name}`; {fix}"));
+            }
+            let op = match op {
+                Some(BinaryOp::Add | BinaryOp::Sub) if target.place.path.is_empty() => BinaryOp::Add,
+                Some(BinaryOp::Mul) if target.place.path.is_empty() => BinaryOp::Mul,
+                _ => {
+                    let rule =
+                        "from outside the loop, only a number variable can change, and only with `+=`, `-=` or `*=`";
+                    return err(span, format!("cannot change `{name}` like this inside a {which}: {rule}"));
+                }
+            };
+            match lanes.reductions.iter().find(|r| r.local == target.owner) {
+                Some(first) if first.op != op => {
+                    return err(span, format!("`{name}` cannot mix `*=` with `+=` or `-=` in one {which}"));
+                }
+                Some(_) => {}
+                None => lanes.reductions.push(Reduction { local: target.owner, op }),
+            }
+            across_lanes |= lanes.simd;
+        }
+        Ok(across_lanes)
+    }
+
+    fn for_stmt(
+        &mut self,
+        parallel: bool,
+        simd: bool,
+        var: Name<'src>,
+        iter: &Iter<'src>,
+        body: &Block<'src>,
+    ) -> Result<TypedStmt> {
+        let scope = self.scope.len();
+        let first_local = self.locals.len();
+        let (index, start, end) = match iter {
+            Iter::Range(start, end) => {
+                // Loop counters are mostly indexes, so plain literals become `usize`.
+                let (start, end) = self.operands(start, end, Some(Ty::USIZE))?;
+                if !start.ty.is_int() || start.ty != end.ty {
+                    let (a, b) = (self.globals.show(start.ty), self.globals.show(end.ty));
+                    let span = Span { start: start.span.start, end: end.span.end };
+                    return err(span, format!("a range needs two integers of the same type, not {a} and {b}"));
+                }
+                (self.declare(var.text, start.ty, false), start, end)
+            }
+            Iter::Elements(e) => {
+                let (source, asked) = match &e.kind {
+                    ExprKind::Unary(UnaryOp::Ref, x) => (&**x, Some(false)),
+                    ExprKind::Unary(UnaryOp::RefMut, x) => (&**x, Some(true)),
+                    _ => (e, None),
+                };
+                if !is_place(source) {
+                    return err(e.span, "`for` needs a range or a `soa` variable");
+                }
+                let mut target = self.place(source)?;
+                target.deref();
+                let Base::Soa { .. } = target.place.ty.base else {
+                    let ty = self.globals.show(target.place.ty);
+                    return err(e.span, format!("`for` needs a range or a `soa`, not {ty}"));
+                };
+                let mutable = asked.unwrap_or(target.lock == Lock::Open);
+                if mutable {
+                    self.require_unlocked(&target, e.span)?;
+                    self.require_unshared(&target, e.span, "; loop over a `&` borrow to only read it")?;
+                }
+                self.lend(&target, mutable, Some(var.text), e.span)?;
+                let index = self.new_local(var.text, Ty::USIZE, false);
+                self.scope.push((var.text, Binding::Element { soa: target.place.clone(), index, mutable }));
+                let start = TypedExpr { kind: TypedExprKind::Int(0), ty: Ty::USIZE, span: e.span };
+                let end = TypedExpr { kind: TypedExprKind::SoaLen(target.place), ty: Ty::USIZE, span: e.span };
+                (index, start, end)
+            }
+        };
+        if parallel || simd {
+            self.lanes.push(Lanes {
+                parallel,
+                simd,
+                index,
+                first_local,
+                depth: self.loop_depth + 1,
+                reads: Vec::new(),
+                writes: Vec::new(),
+                reductions: Vec::new(),
+                captures: BTreeSet::new(),
+            });
+        }
+        let body = self.loop_body(body);
+        self.scope.truncate(scope);
+        if !(parallel || simd) {
+            return Ok(TypedStmt::For { index, start, end, body, simd, reductions: Vec::new(), parallel: None });
+        }
+
+        let lanes = self.lanes.pop().expect("pushed above");
+        let (which, each) = lanes.names();
+        if let Some(read) = lanes.reads.iter().find(|read| lanes.reductions.iter().any(|r| r.local == read.local)) {
+            let name = self.locals[read.local].name;
+            let message = format!("`{name}` is split across {each}s in this {which}, so it can only be read after it");
+            return err(read.span, message);
+        }
+        let stray = lanes.reads.iter().find(|r| lanes.writes.contains(&r.local) && r.index != Some(index));
+        if let Some(read) = stray {
+            let name = self.locals[read.local].name;
+            let rule = "it may only use the element at the loop's own index";
+            return err(
+                read.span,
+                format!("another thread could be changing this: since this {which} writes to `{name}`, {rule}"),
+            );
+        }
+        let parallel = parallel.then(|| lanes.captures.into_iter().collect());
+        Ok(TypedStmt::For { index, start, end, body, simd, reductions: lanes.reductions, parallel })
+    }
+
+    /// A loop that becomes a function has to be handed the outer variables it uses.
+    fn capture(&mut self, local: LocalId) {
+        if self.locals[local].constant.is_none() {
+            for lanes in self.lanes.iter_mut().filter(|lanes| local < lanes.first_local) {
+                lanes.captures.insert(local);
+            }
+        }
+    }
+
+    /// The local that stands for a `comptime let` in this function.
+    fn constant(&mut self, id: ConstantId) -> Result<LocalId> {
+        if let Some(local) = self.locals.iter().position(|l| l.constant == Some(id)) {
+            return Ok(local);
+        }
+        let constant = self.globals.constant(id)?;
+        self.locals.push(Local { name: constant.name, ty: constant.ty, mutable: false, constant: Some(id) });
+        Ok(self.locals.len() - 1)
+    }
+
+    // ---- Places ----
+
+    /// `e` must pass `is_place`. Does not check borrows: the caller knows how the place is used.
+    fn place(&mut self, e: &Expr<'src>) -> Result<Target> {
+        match &e.kind {
+            ExprKind::Var(name) => {
+                let found = self.scope.iter().rev().find(|(n, _)| n == name).map(|(_, binding)| binding.clone());
+                let binding = match (found, self.globals.constant_ids.get(name)) {
+                    (Some(binding), _) => binding,
+                    (None, Some(&id)) => Binding::Local(self.constant(id)?),
+                    (None, None) => return err(e.span, format!("unknown variable `{name}`")),
+                };
+                Ok(match binding {
+                    Binding::Broken => return Err(None),
+                    Binding::Runtime => {
+                        let why = "it is only known while the program runs";
+                        return err(e.span, format!("a `comptime` block cannot use `{name}`: {why}"));
+                    }
+                    Binding::Local(id) => {
+                        self.capture(id);
+                        Target {
+                            place: Place { root: id, path: Vec::new(), ty: self.locals[id].ty },
+                            owner: id,
+                            lock: if self.locals[id].mutable { Lock::Open } else { Lock::NotMut },
+                        }
+                    }
+                    Binding::Element { soa, index, mutable } => {
+                        self.capture(soa.root);
+                        self.capture(index);
+                        let load = TypedExprKind::Load(Place { root: index, path: Vec::new(), ty: Ty::USIZE });
+                        let lock = if mutable { Lock::Open } else { Lock::SharedBorrow };
+                        element(soa, TypedExpr { kind: load, ty: Ty::USIZE, span: e.span }, index, lock)
+                    }
+                })
+            }
+            ExprKind::Unary(UnaryOp::Deref, x) => {
+                let mut target = self.place(x)?;
+                if target.place.ty.by == By::Value {
+                    return err(e.span, format!("`*` needs a borrow, not {}", self.globals.show(target.place.ty)));
+                }
+                target.deref();
+                Ok(target)
+            }
+            ExprKind::Field(base, name) => {
+                let mut target = self.place(base)?;
+                target.deref();
+                let (field, ty) = self.field(target.place.ty, *name)?;
+                target.place.ty = ty;
+                let step = match target.place.path.pop() {
+                    Some(Step::Element(index)) => Step::Column { field, index },
+                    other => {
+                        target.place.path.extend(other);
+                        Step::Field(field)
+                    }
+                };
+                target.place.path.push(step);
+                Ok(target)
+            }
+            ExprKind::Index(base, index) => {
+                let mut target = self.place(base)?;
+                target.deref();
+                if !matches!(target.place.ty.base, Base::Soa { .. }) {
+                    return err(
+                        base.span,
+                        format!("only a `soa` can be indexed, not {}", self.globals.show(target.place.ty)),
+                    );
+                }
+                let index = self.expr_of(index, Ty::USIZE)?;
+                Ok(element(target.place, index, target.owner, target.lock))
+            }
+            _ => unreachable!("callers check is_place"),
+        }
+    }
+
+    fn field(&self, ty: Ty, name: Name<'src>) -> Result<(usize, Ty)> {
+        match ty.base {
+            Base::Struct(id) if ty.by == By::Value => {
+                let s = &self.globals.structs[id];
+                match s.fields.iter().position(|f| f.name == name.text) {
+                    Some(i) => Ok((i, s.fields[i].ty)),
+                    None => err(name.span, format!("struct `{}` has no field `{}`", s.name, name.text)),
+                }
+            }
+            Base::Soa { .. } if name.text == "len" => err(name.span, "the length of a `soa` can only be read"),
+            Base::Soa { .. } => err(name.span, format!("pick an element first, as in `name[i].{}`", name.text)),
+            _ => err(name.span, format!("{} has no fields", self.globals.show(ty))),
+        }
+    }
+
+    // ---- Expressions ----
+
+    /// An expression that must have type `ty`.
+    fn expr_of(&mut self, e: &Expr<'src>, ty: Ty) -> Result<TypedExpr> {
+        let typed = self.expr(e, Some(ty))?;
+        self.globals.convert(typed, ty)
+    }
+
+    /// `hint` only picks the type of literals. Use `expr_of` to require a type.
+    fn expr(&mut self, e: &Expr<'src>, hint: Option<Ty>) -> Result<TypedExpr> {
+        let (kind, ty) = match &e.kind {
+            ExprKind::Int(n) => return self.int(*n as i128, hint, e.span),
+            ExprKind::Float(n) => {
+                let ty = hint.filter(|ty| ty.is_float()).unwrap_or(Ty::value(Base::F64));
+                if ty.base == Base::F32 && !(*n as f32).is_finite() {
+                    return err(e.span, "this number does not fit in `f32`");
+                }
+                (TypedExprKind::Float(*n), ty)
+            }
+            ExprKind::Bool(b) => (TypedExprKind::Bool(*b), Ty::BOOL),
+            ExprKind::Var(_) | ExprKind::Field(..) | ExprKind::Index(..) | ExprKind::Unary(UnaryOp::Deref, _) => {
+                return self.read(e, hint);
+            }
+            ExprKind::Unary(op @ (UnaryOp::Ref | UnaryOp::RefMut), x) => {
+                return self.borrow(x, *op == UnaryOp::RefMut, e.span);
+            }
+            ExprKind::Unary(op, x) => {
+                if let (UnaryOp::Neg, ExprKind::Int(n)) = (op, &x.kind) {
+                    return self.int(-(*n as i128), hint, e.span);
+                }
+                let x = self.expr(x, hint)?;
+                let ty = x.ty;
+                let fine = match op {
+                    UnaryOp::Neg => ty.is_numeric() && ty != Ty::USIZE,
+                    _ => ty.is_int() || ty == Ty::BOOL,
+                };
+                if !fine {
+                    return err(e.span, format!("this operator does not work on {}", self.globals.show(ty)));
+                }
+                (TypedExprKind::Unary(*op, Box::new(x)), ty)
+            }
+            ExprKind::Binary(op, l, r) => {
+                use BinaryOp::*;
+                let compares = matches!(op, Eq | Ne | Lt | Le | Gt | Ge);
+                let (l, r) = self.operands(l, r, if compares { None } else { hint })?;
+                let ty = l.ty;
+                if ty != r.ty {
+                    let (a, b) = (self.globals.show(ty), self.globals.show(r.ty));
+                    return err(e.span, format!("both sides must have the same type, but they are {a} and {b}"));
+                }
+                let fine = match op {
+                    Add | Sub | Mul | Div | Rem | Lt | Le | Gt | Ge => ty.is_numeric(),
+                    Eq | Ne => ty.is_scalar(),
+                    And | Or => ty == Ty::BOOL,
+                    BitAnd | BitOr | BitXor => ty.is_int() || ty == Ty::BOOL,
+                    Shl | Shr => ty.is_int(),
+                };
+                if !fine {
+                    return err(e.span, format!("this operator does not work on {}", self.globals.show(ty)));
+                }
+                (TypedExprKind::Binary(*op, Box::new(l), Box::new(r)), if compares { Ty::BOOL } else { ty })
+            }
+            ExprKind::Cast(x, target) => {
+                let to = self.globals.resolve(target)?;
+                let x = self.expr(x, Some(to).filter(|ty| ty.is_int()))?;
+                if !to.is_numeric() || !(x.ty.is_numeric() || x.ty == Ty::BOOL && to.is_int()) {
+                    let (from, to) = (self.globals.show(x.ty), self.globals.show(to));
+                    return err(e.span, format!("cannot convert {from} to {to}"));
+                }
+                (TypedExprKind::Cast(Box::new(x)), to)
+            }
+            ExprKind::Call(name, args) if let Some(want) = printer(name.text) => {
+                if args.is_empty() {
+                    return err(e.span, format!("`{}` needs at least one value", name.text));
+                }
+                if want.is_some() && args.len() > 1 {
+                    return err(e.span, format!("`{}` takes 1 argument(s), not {}", name.text, args.len()));
+                }
+                if self.in_simd() {
+                    return err(e.span, "`print` cannot run inside a `simd for`");
+                }
+                if self.comptime {
+                    return err(e.span, "`print` cannot run at compile time");
+                }
+                self.facts.not_vectorizable = true;
+                let check = |arg| match want {
+                    Some(want) => self.expr_of(arg, want),
+                    None => self.expr(arg, None),
+                };
+                let args = args.iter().map(check).collect::<Result<Vec<_>>>()?;
+                if let Some(x) = args.iter().find(|x| !x.ty.is_scalar()) {
+                    return err(x.span, format!("`print` needs numbers or `bool`s, not {}", self.globals.show(x.ty)));
+                }
+                (TypedExprKind::Print(args), Ty::value(Base::Nothing))
+            }
+            ExprKind::Call(name, args) => match Math::from_name(name.text) {
+                Some(function) => return self.math(function, *name, args, hint, e.span),
+                None => return self.call(*name, args, e.span, false),
+            },
+            ExprKind::Struct(name, values) => {
+                let Some(&id) = self.globals.struct_ids.get(name.text) else {
+                    return err(name.span, format!("unknown struct `{}`", name.text));
+                };
+                no_duplicates(values.iter().map(|(name, _)| *name), "field")?;
+                let ty = Ty::value(Base::Struct(id));
+                let mut fields = Vec::new();
+                for (name, value) in values {
+                    let (field, ty) = self.field(ty, *name)?;
+                    fields.push((field, self.expr_of(value, ty)?));
+                }
+                let missing = (0..self.globals.structs[id].fields.len()).find(|i| fields.iter().all(|(f, _)| f != i));
+                if let Some(i) = missing {
+                    let field = self.globals.structs[id].fields[i].name;
+                    return err(e.span, format!("field `{field}` of `{}` is missing", name.text));
+                }
+                (TypedExprKind::Struct(fields), ty)
+            }
+            ExprKind::Comptime(block) => {
+                let hide = |binding: &Binding| match binding {
+                    Binding::Broken => Binding::Broken,
+                    _ => Binding::Runtime,
+                };
+                let outside = self.scope.iter().map(|(name, binding)| (*name, hide(binding))).collect();
+                let (ty, value) = self.globals.compute_block(block, hint, outside, e.span)?;
+                if matches!(ty.base, Base::Soa { .. }) {
+                    return err(e.span, "this block gives a `soa`, which only a `comptime let` can store");
+                }
+                return Ok(self.globals.literal(value, ty, e.span));
+            }
+            ExprKind::Soa { .. } => return err(e.span, "a new `soa` must be stored directly in a `let`"),
+        };
+        Ok(TypedExpr { kind, ty, span: e.span })
+    }
+
+    fn int(&self, n: i128, hint: Option<Ty>, span: Span) -> Result<TypedExpr> {
+        if let Some(ty) = hint.filter(|ty| ty.is_float()) {
+            return err(span, format!("expected {}, found an integer; write `{n}.0`", self.globals.show(ty)));
+        }
+        let ty = hint.filter(|ty| ty.is_int()).unwrap_or(Ty::value(Base::I32));
+        let fits = match ty.base {
+            Base::I32 => i32::try_from(n).is_ok(),
+            Base::I64 => i64::try_from(n).is_ok(),
+            _ => u64::try_from(n).is_ok(),
+        };
+        if !fits {
+            return err(span, format!("`{n}` does not fit in {}", self.globals.show(ty)));
+        }
+        Ok(TypedExpr { kind: TypedExprKind::Int(n), ty, span })
+    }
+
+    /// Checks both sides, letting a literal on either side take the type of the other.
+    fn operands(&mut self, l: &Expr<'src>, r: &Expr<'src>, hint: Option<Ty>) -> Result<(TypedExpr, TypedExpr)> {
+        if !is_literal(r) && is_literal(l) {
+            let r = self.expr(r, hint)?;
+            Ok((self.expr(l, Some(r.ty))?, r))
+        } else {
+            let l = self.expr(l, hint)?;
+            let r = self.expr(r, Some(l.ty))?;
+            Ok((l, r))
+        }
+    }
+
+    fn read(&mut self, e: &Expr<'src>, hint: Option<Ty>) -> Result<TypedExpr> {
+        if !is_place(e) {
+            let ExprKind::Field(base, name) = &e.kind else {
+                return err(e.span, "only a variable can be indexed or dereferenced");
+            };
+            let base = self.expr(base, None)?;
+            let (field, ty) = self.field(base.ty, *name)?;
+            return Ok(TypedExpr { kind: TypedExprKind::FieldOf(Box::new(base), field), ty, span: e.span });
+        }
+        if let ExprKind::Field(base, name) = &e.kind
+            && name.text == "len"
+        {
+            let mut target = self.place(base)?;
+            target.deref();
+            // The length never changes, so reading it is fine even during a mutable borrow.
+            if let Base::Soa { .. } = target.place.ty.base {
+                return Ok(TypedExpr { kind: TypedExprKind::SoaLen(target.place), ty: Ty::USIZE, span: e.span });
+            }
+        }
+        let target = self.place(e)?;
+        let ty = target.place.ty;
+        if ty.by != By::Value {
+            // Using a borrow lends it on. Copying a `&mut` would create two of them.
+            let mutable = ty.by == By::Mut && hint.is_none_or(|h| h.by != By::Shared);
+            return self.borrow(e, mutable, e.span);
+        }
+        if matches!(ty.base, Base::Soa { .. }) {
+            return err(e.span, "a `soa` is never copied; borrow it with `&` or `&mut`");
+        }
+        self.access(target.owner, Access::Use, plain_index(&target.place), e.span)?;
+        let whole = target.place.path.iter().all(|step| matches!(step, Step::Field(_)));
+        let load = TypedExpr { kind: TypedExprKind::Load(target.place), ty, span: e.span };
+        // Entries of a table stay loads, so that each one does not cost a copy of the table here.
+        if whole { self.fold(load, "this constant") } else { Ok(load) }
+    }
+
+    /// Replaces an expression by its value when that is known already.
+    fn fold(&self, e: TypedExpr, what: &str) -> Result<TypedExpr> {
+        let known = match &e.kind {
+            TypedExprKind::Call(_, args) => args.iter().all(|arg| self.is_known(arg)),
+            _ => self.is_known(&e),
+        };
+        // Compile-time code is run as a whole later on.
+        if self.comptime || !known || e.ty.base == Base::Nothing {
+            return Ok(e);
+        }
+        let (ty, span) = (e.ty, e.span);
+        let value = self.globals.run(self.locals.clone(), vec![TypedStmt::Return(Some(e))], ty, what)?;
+        Ok(self.globals.literal(value, ty, span))
+    }
+
+    /// Whether the value only depends on literals and `comptime let`s.
+    fn is_known(&self, e: &TypedExpr) -> bool {
+        match &e.kind {
+            TypedExprKind::Int(_) | TypedExprKind::Float(_) | TypedExprKind::Bool(_) => true,
+            TypedExprKind::Load(place) | TypedExprKind::Borrow(place) | TypedExprKind::SoaLen(place) => {
+                self.locals[place.root].constant.is_some()
+                    && place.path.iter().all(|step| match step {
+                        Step::Element(index) | Step::Column { index, .. } => self.is_known(index),
+                        Step::Deref | Step::Field(_) => true,
+                    })
+            }
+            TypedExprKind::Unary(_, x) | TypedExprKind::Cast(x) | TypedExprKind::FieldOf(x, _) => self.is_known(x),
+            TypedExprKind::Binary(_, l, r) => self.is_known(l) && self.is_known(r),
+            TypedExprKind::Math(_, args) => args.iter().all(|arg| self.is_known(arg)),
+            TypedExprKind::Struct(fields) => fields.iter().all(|(_, value)| self.is_known(value)),
+            // Calls that are known have been replaced already.
+            TypedExprKind::Call(..) | TypedExprKind::Print(_) | TypedExprKind::Soa => false,
+        }
+    }
+
+    fn math(
+        &mut self,
+        function: Math,
+        name: Name<'src>,
+        args: &[Expr<'src>],
+        hint: Option<Ty>,
+        span: Span,
+    ) -> Result<TypedExpr> {
+        let count = function.arguments();
+        if args.len() != count {
+            return err(span, format!("`{}` takes {count} argument(s), not {}", name.text, args.len()));
+        }
+        // Literals take the type of the first argument that has one of its own.
+        let first = args.iter().position(|arg| !is_literal(arg)).unwrap_or(0);
+        let typed = self.expr(&args[first], hint)?;
+        let ty = typed.ty;
+        if !(ty.is_float() || function.takes_integers() && ty.is_int()) {
+            let kind = if function.takes_integers() { "a number" } else { "`f32` or `f64`" };
+            return err(args[first].span, format!("`{}` needs {kind}, not {}", name.text, self.globals.show(ty)));
+        }
+        let others = args.iter().enumerate().filter(|(i, _)| *i != first);
+        let mut operands = others.map(|(_, arg)| self.expr_of(arg, ty)).collect::<Result<Vec<_>>>()?;
+        operands.insert(first, typed);
+        Ok(TypedExpr { kind: TypedExprKind::Math(function, operands), ty, span })
+    }
+
+    /// `table` allows a function that returns a `soa`.
+    fn call(&mut self, name: Name<'src>, args: &[Expr<'src>], span: Span, table: bool) -> Result<TypedExpr> {
+        let Some(&id) = self.globals.function_ids.get(name.text) else {
+            return err(name.span, format!("unknown function `{}`", name.text));
+        };
+        let signature = self.globals.signature(id)?;
+        let Signature { params, ret } = &*signature;
+        if self.comptime && !self.globals.program.functions[id].comptime {
+            return err(name.span, format!("`{}` is not a `comptime fn`, so it cannot run at compile time", name.text));
+        }
+        if matches!(ret.base, Base::Soa { .. }) && !table {
+            return err(span, format!("`{}` returns a `soa`, which only a `comptime let` can store", name.text));
+        }
+        if args.len() != params.len() {
+            return err(span, format!("`{}` takes {} argument(s), not {}", name.text, params.len(), args.len()));
+        }
+        // Borrows pile up from argument to argument, which is what catches `f(&mut a, &mut a)`.
+        let loans = self.loans.len();
+        let args = args.iter().zip(params).map(|(arg, &ty)| self.expr_of(arg, ty)).collect::<Result<_>>()?;
+        self.loans.truncate(loans);
+        let mut call = TypedExpr { kind: TypedExprKind::Call(id, args), ty: *ret, span };
+        if self.globals.program.functions[id].comptime {
+            call = self.fold(call, &format!("`{}`", name.text))?;
+        }
+        if let TypedExprKind::Call(..) = call.kind {
+            self.facts.calls.push(id);
+            if self.in_simd() {
+                self.facts.simd_calls.push((id, name.span));
+            }
+        }
+        Ok(call)
+    }
+}
+
+fn element(mut soa: Place, index: TypedExpr, owner: LocalId, lock: Lock) -> Target {
+    if let Base::Soa { element, .. } = soa.ty.base {
+        soa.ty = Ty::value(Base::Struct(element));
+    }
+    soa.path.push(Step::Element(Box::new(index)));
+    Target { place: soa, owner, lock }
+}
+
+/// `i` for `soa[i]` or `soa[i].x`, when `i` is just a variable.
+fn plain_index(place: &Place) -> Option<LocalId> {
+    match place.path.last()? {
+        Step::Element(index) | Step::Column { index, .. } => match &index.kind {
+            TypedExprKind::Load(at) if at.path.is_empty() => Some(at.root),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether the expression names memory: a variable, or a field, element or target of one.
+fn is_place(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Var(_) => true,
+        ExprKind::Field(x, _) | ExprKind::Index(x, _) | ExprKind::Unary(UnaryOp::Deref, x) => is_place(x),
+        _ => false,
+    }
+}
+
+fn is_literal(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Int(_) | ExprKind::Float(_) => true,
+        ExprKind::Unary(UnaryOp::Neg | UnaryOp::Not, x) => is_literal(x),
+        // Right side first: in a long `a + b + c + ...` it is the short one.
+        ExprKind::Binary(_, l, r) => is_literal(r) && is_literal(l),
+        _ => false,
+    }
+}
+
+fn always_returns(body: &[TypedStmt]) -> bool {
+    body.iter().any(|s| match s {
+        TypedStmt::Return(_) => true,
+        TypedStmt::If { then, otherwise, .. } => always_returns(then) && always_returns(otherwise),
+        _ => false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PARTICLE: &str = "struct Particle { x: f32, y: f32, vx: f32, vy: f32 }\n";
+
+    fn run<T>(src: &str, then: impl Fn(std::result::Result<TypedModule, Vec<Diagnostic>>) -> T) -> T {
+        let program = crate::parser::parse(&crate::lexer::lex(src).unwrap()).unwrap_or_else(|e| panic!("{e:?}"));
+        then(check(&program))
+    }
+
+    /// Error messages, each with the source text it points at.
+    fn errors(src: &str) -> Vec<(String, String)> {
+        run(src, |result| {
+            let errors = result.err().unwrap_or_default();
+            errors.into_iter().map(|e| (e.message, src[e.span.start..e.span.end].to_string())).collect()
+        })
+    }
+
+    #[track_caller]
+    fn accepts(src: &str) {
+        assert_eq!(errors(&format!("{PARTICLE}{src}")), [], "{src}");
+    }
+
+    /// Exactly one error, containing `message` and pointing at `at`.
+    #[track_caller]
+    fn rejects(src: &str, message: &str, at: &str) {
+        let found = errors(&format!("{PARTICLE}{src}"));
+        assert!(matches!(&found[..], [(m, a)] if m.contains(message) && a == at), "{src}\n{found:#?}");
+    }
+
+    /// The same, for statements in a function with some variables to use.
+    #[track_caller]
+    fn body_rejects(stmts: &str, message: &str, at: &str) {
+        rejects(&body(stmts), message, at);
+    }
+
+    #[track_caller]
+    fn body_accepts(stmts: &str) {
+        accepts(&body(stmts));
+    }
+
+    fn body(stmts: &str) -> String {
+        format!(
+            "fn two(a: &mut i32, b: &mut i32) {{}} fn mixed(a: &mut i32, b: &i32) {{}} fn read(a: &i32, b: &i32) {{}}
+             fn value(a: &mut i32, b: i32) -> i32 {{ return b; }} fn half(x: f32) -> f32 {{ return x * 0.5; }}
+             fn all(ps: &mut soa[Particle]) {{}} fn view(ps: &soa[Particle]) {{}}
+             fn test(ps: &mut soa[Particle], ro: &soa[Particle], n: usize, f: f32) {{
+                 let mut a = 1; let mut b = 2; let c = 3; let mut total: f32 = 0.0;
+                 {stmts}
+             }}"
+        )
+    }
+
+    #[test]
+    fn sample_program_lowers_to_columns_and_flags() {
+        run(include_str!("../examples/particles.apx"), |result| {
+            let module = result.unwrap();
+            let [update, main] = &module.functions[..] else { panic!() };
+            assert_eq!(
+                update.params,
+                [Param { noalias: true, readonly: false }, Param { noalias: false, readonly: false }]
+            );
+            assert!(!update.vectorizable);
+
+            let TypedStmt::For { index, end, body, simd: true, reductions, .. } = &update.body[1] else { panic!() };
+            assert!(matches!(&end.kind, TypedExprKind::SoaLen(soa) if soa.root == 0));
+            let [Reduction { local, op: BinaryOp::Add }] = reductions[..] else { panic!() };
+            assert_eq!(update.locals[local].name, "total_energy");
+
+            // p.x is column 0 of `particles`, at the loop's index.
+            let TypedStmt::Assign { target, reduction: false, .. } = &body[0] else { panic!() };
+            assert_eq!((target.root, target.ty), (0, Ty::value(Base::F32)));
+            let [Step::Deref, Step::Column { field: 0, index: at }] = &target.path[..] else { panic!() };
+            assert!(matches!(&at.kind, TypedExprKind::Load(place) if place.root == *index));
+            assert!(matches!(&body[2], TypedStmt::Assign { target, reduction: true, .. } if target.root == local));
+
+            // The borrow drops the length from its type, but the place keeps it.
+            let TypedStmt::Let { value, .. } = &main.body[1] else { panic!() };
+            let TypedExprKind::Call(0, args) = &value.kind else { panic!() };
+            let TypedExprKind::Borrow(swarm) = &args[0].kind else { panic!() };
+            assert_eq!(swarm.ty.base, Base::Soa { element: 0, len: Some(100000) });
+            assert_eq!(args[0].ty, Ty { base: Base::Soa { element: 0, len: None }, by: By::Mut });
+            assert_eq!(args[1].ty, Ty::value(Base::F32));
+        });
+    }
+
+    #[test]
+    fn realistic_programs() {
+        accepts(
+            "fn main() -> i32 { let mut ps = soa[Particle; 2 * 512]; step(&mut ps, 0.01); return 0; }
+             fn step(ps: &mut soa[Particle], dt: f32) {
+                 for i in 0..ps.len {
+                     let me = ps[i];
+                     let mut ax: f32 = 0.0;
+                     simd for q in &ps {
+                         let dx = q.x - me.x;
+                         if dx > 0.0 { ax += pull(dx); } else { ax -= pull(-dx); }
+                     }
+                     ps[i].vx += ax * dt;
+                 }
+             }
+             fn pull(d: f32) -> f32 { return 1.0 / (d * d + 0.01); }",
+        );
+        accepts(
+            "struct Cell { v: f64 }
+             fn multiply(a: &soa[Cell], b: &soa[Cell], c: &mut soa[Cell], n: usize) {
+                 for i in 0..n { for k in 0..n {
+                     let aik = a[i * n + k].v;
+                     simd for j in 0..n { c[i * n + j].v += aik * b[k * n + j].v; }
+                 } }
+             }",
+        );
+        accepts(
+            "fn f(n: i32) -> i32 { if n < 2 { return n; } else { return f(n - 1) + g(); } } fn g() -> i32 { return 1; }",
+        );
+        accepts(
+            "fn f(b: &mut Outer) { b.inner.p.x = 1.0; } struct Outer { inner: Inner } struct Inner { p: Particle }",
+        );
+    }
+
+    #[test]
+    fn declarations() {
+        rejects("struct A { x: i32 } struct A { y: i32 }", "struct `A` is defined twice", "A");
+        rejects("fn f() {} fn f() {}", "function `f` is defined twice", "f");
+        rejects("struct A { x: i32, x: f32 }", "field `x` appears twice", "x");
+        rejects("fn f(a: i32, a: i32) {}", "parameter `a` appears twice", "a");
+        rejects("fn f(a: Nope) {}", "unknown type `Nope`", "Nope");
+        rejects("struct A { p: &i32 }", "a struct field cannot be a borrow", "&i32");
+        rejects("fn f(a: &i32) -> &i32 { return a; }", "a return value cannot be a borrow", "&i32");
+        let cycle = errors("struct A { b: B } struct B { a: A } struct Fine { x: i32 }");
+        assert_eq!(
+            cycle.iter().map(|(m, _)| m.as_str()).collect::<Vec<_>>(),
+            ["struct `A` contains itself", "struct `B` contains itself"]
+        );
+        // One error per function, not one per file.
+        assert_eq!(errors("fn f() { x; } fn g() { y; }").len(), 2);
+    }
+
+    #[test]
+    fn soa_types() {
+        rejects("fn f(a: &soa[f32]) {}", "a `soa` holds structs, and `f32` is not one", "f32");
+        rejects("struct A { p: Particle } fn f(a: &soa[A]) {}", "`A.p` is `Particle`", "A");
+        rejects("fn f(a: soa[Particle; 4]) {}", "must be borrowed", "soa[Particle; 4]");
+        for (len, message) in [
+            ("0", "from 1 to 2^48"),
+            ("2 - 5", "not -3"),
+            ("1 << 63", "from 1 to 2^48"),
+            ("n", "constant integer"),
+            ("1.5", "constant integer"),
+            ("1 / 0", "cannot be computed"),
+        ] {
+            body_rejects(&format!("let s = soa[Particle; {len}];"), message, len);
+        }
+        body_accepts("let s: soa[Particle; 8] = soa[Particle; (1 << 4) / 2]; view(&s);");
+        body_rejects("let s: soa[Particle; 4] = soa[Particle; 5];", "found `soa[Particle; 5]`", "soa[Particle; 5]");
+        body_rejects("let s: soa[Particle] = soa[Particle; 5];", "needs a length", "soa[Particle]");
+        body_rejects("let s = soa[Particle; 5]; let t = s;", "never copied", "s");
+        body_rejects("all(&mut soa[Particle; 5]);", "only a variable or a field can be borrowed", "soa[Particle; 5]");
+        body_rejects("ps.x = 1.0;", "pick an element first", "x");
+        body_rejects("ps.len = 1;", "can only be read", "len");
+        body_rejects("let r = &ps[0];", "whole `soa` element cannot be borrowed", "ps[0]");
+        body_rejects("ps[a].x = 1.0;", "expected `usize`, found `i32`", "a");
+    }
+
+    #[test]
+    fn type_errors() {
+        body_rejects("let x: f64 = f;", "expected `f64`, found `f32`; convert it with `as`", "f");
+        body_rejects("let x: f32 = 1;", "write `1.0`", "1");
+        body_rejects("let x = f * 2;", "write `2.0`", "2");
+        body_rejects("let x: i32 = 2147483648;", "does not fit in `i32`", "2147483648");
+        body_rejects("let x: usize = -1;", "`-1` does not fit in `usize`", "-1");
+        body_rejects("let x: f32 = 1e300;", "does not fit in `f32`", "1e300");
+        body_rejects("a + n;", "same type, but they are `i32` and `usize`", "a + n");
+        body_rejects("true + false;", "does not work on `bool`", "true + false");
+        body_rejects("f & f;", "does not work on `f32`", "f & f");
+        body_rejects("-n;", "does not work on `usize`", "-n");
+        body_rejects("if a { }", "expected `bool`, found `i32`", "a");
+        body_rejects("while 1 { }", "expected `bool`, found `i32`", "1");
+        body_rejects("a = true;", "expected `i32`, found `bool`", "true");
+        body_rejects("a as bool;", "cannot convert `i32` to `bool`", "a as bool");
+        body_rejects("true as f32;", "cannot convert `bool` to `f32`", "true as f32");
+        body_rejects("half(1.0, 2.0);", "takes 1 argument(s), not 2", "half(1.0, 2.0)");
+        body_rejects("half(a);", "expected `f32`, found `i32`", "a");
+        body_rejects("nope();", "unknown function `nope`", "nope");
+        body_rejects("sqrt(a);", "`sqrt` needs `f32` or `f64`, not `i32`", "a");
+        body_rejects("sqrt(f, f);", "takes 1 argument(s), not 2", "sqrt(f, f)");
+        body_accepts("let x: f32 = sqrt(2.0); let y: f64 = sqrt(2.0); simd for p in ps { p.x = sqrt(p.y); }");
+        rejects("fn sqrt(x: f32) -> f32 { return x; }", "`sqrt` is built in", "sqrt");
+        rejects("fn print(x: f32) { }", "`print` is built in", "print");
+        rejects("fn max(x: f32) { }", "`max` is built in", "max");
+        body_rejects("print(a, ps[0]);", "`print` needs numbers or `bool`s, not `Particle`", "ps[0]");
+        body_rejects("print();", "`print` needs at least one value", "print()");
+        body_rejects("let x = print(a);", "returns nothing", "print(a)");
+        body_accepts("print(a); print(f, n, true, 1.5); print_f32(f); print_f32(1.0); print_f64(1.5); print_i64(-3);");
+        body_rejects("print_i64(n);", "expected `i64`, found `usize`; convert it with `as`", "n");
+        body_rejects("print_f64(1.0, 2.0);", "takes 1 argument(s), not 2", "print_f64(1.0, 2.0)");
+        rejects("fn print_f32(x: f32) { }", "`print_f32` is built in", "print_f32");
+        body_accepts(
+            "let x: f32 = max(0.0, f); let y = min(n, 3); let z = abs(-a) + max(1, 2); let w = fma(2.0, f, 1.0) + f;",
+        );
+        body_accepts("let x: f64 = pow(2.0, 0.5) + sin(1.0) * cos(1.0) - exp(ln(2.0)) + floor(1.5) - ceil(1.5);");
+        body_rejects("max(f, n);", "expected `f32`, found `usize`", "n");
+        body_rejects("max(f);", "takes 2 argument(s), not 1", "max(f)");
+        body_rejects("max(true, false);", "`max` needs a number, not `bool`", "true");
+        body_rejects("floor(a);", "`floor` needs `f32` or `f64`, not `i32`", "a");
+        // Checking an argument twice per level would take until the end of time here.
+        body_accepts(&format!("let x = {}f{};", "sqrt(".repeat(60), ")".repeat(60)));
+        rejects("fn main(a: i32) { }", "`main` must take no parameters", "main");
+        rejects("fn main() -> f32 { return 1.0; }", "return `i32` or nothing", "main");
+        body_rejects("nope;", "unknown variable `nope`", "nope");
+        body_rejects("if true { let q = 1; } q;", "unknown variable `q`", "q");
+        body_rejects("a.x;", "`i32` has no fields", "x");
+        body_rejects("ps[0].z;", "struct `Particle` has no field `z`", "z");
+        body_rejects("let x = view(ro);", "returns nothing", "view(ro)");
+        body_rejects("for i in 0..f { }", "write `0.0`", "0");
+        body_rejects("for i in a..n { }", "two integers of the same type", "a..n");
+        body_rejects("for i in a { }", "a range or a `soa`, not `i32`", "a");
+        body_rejects("break;", "only work inside a loop", "break;");
+        rejects("struct P { a: i32, b: i32 } fn f() { P { a: 1 }; }", "field `b` of `P` is missing", "P { a: 1 }");
+        rejects("struct P { a: i32 } fn f() { P { a: 1, a: 2 }; }", "field `a` appears twice", "a");
+        body_accepts(
+            "let x = -2147483648; let y = 5000000000 as i64; let z = 1 + 2 * n; let w = (a as f32) * f; let m = !0;",
+        );
+        body_accepts("for i in 0..10 { ps[i].x = 1 as f32; if i == 3 { break; } else { continue; } }");
+    }
+
+    #[test]
+    fn returns() {
+        rejects("fn f() -> i32 { return 1.0; }", "expected `i32`, found `f64`", "1.0");
+        rejects("fn f() -> i32 { return; }", "must return `i32`", "return;");
+        rejects("fn f() { return 1; }", "no return type", "1");
+        rejects("fn f(c: bool) -> i32 { if c { return 1; } }", "can reach its end without a `return`", "f");
+        rejects("fn f(c: bool) -> i32 { while c { return 1; } }", "can reach its end without a `return`", "f");
+    }
+
+    #[test]
+    fn invalid_left_sides() {
+        body_rejects("1 = 2;", "cannot assign to this", "1");
+        body_rejects("a + b = 2;", "cannot assign to this", "a + b");
+        body_rejects("half(f) += 2.0;", "cannot assign to this", "half(f)");
+        body_rejects("let r = &mut a; r = &mut b;", "cannot be pointed at something else", "r");
+        body_rejects("*a = 2;", "`*` needs a borrow, not `i32`", "*a");
+        body_rejects("*ps = *ps;", "a whole `soa` cannot be assigned", "*ps");
+        body_accepts("let r = &mut a; *r = 2; *r += *r;");
+    }
+
+    #[test]
+    fn mutability() {
+        body_rejects("c = 4;", "cannot change `c`: only `let mut`", "c");
+        body_rejects("c += 4;", "cannot change `c`: only `let mut`", "c");
+        body_rejects("f = 4.0;", "cannot change `f`: only `let mut`", "f");
+        body_rejects("let r = &mut c;", "cannot change `c`: only `let mut`", "c");
+        body_rejects("for i in 0..4 { i = 2; }", "cannot change `i`", "i");
+        body_rejects("ro[0].x = 1.0;", "cannot change `ro`: it is an immutable `&` borrow", "ro[0].x");
+        body_rejects("let r = &a; *r = 2;", "cannot change `r`: it is an immutable `&` borrow", "*r");
+        body_rejects("for p in ro { p.x = 1.0; }", "cannot change `p`: it is an immutable `&` borrow", "p.x");
+        body_rejects("for p in &ps { p.x = 1.0; }", "cannot change `p`: it is an immutable `&` borrow", "p.x");
+        body_rejects("for p in &mut ro { }", "cannot change `ro`", "&mut ro");
+        body_rejects("all(ro);", "expected `&mut soa[Particle]`, found `&soa[Particle]`", "ro");
+        rejects("fn f(p: &Particle) { p.x = 1.0; }", "cannot change `p`: it is an immutable `&` borrow", "p.x");
+        accepts("fn f(p: &mut Particle) { p.x = 1.0; let copy = *p; *p = copy; }");
+    }
+
+    #[test]
+    fn aliasing() {
+        body_rejects(
+            "two(&mut a, &mut a);",
+            "cannot borrow `a` as mutable: it is already mutably borrowed earlier in this call",
+            "&mut a",
+        );
+        body_rejects("mixed(&mut a, &a);", "cannot borrow `a`: it is already mutably borrowed", "&a");
+        body_rejects("value(&mut a, a);", "cannot use `a`: it is already mutably borrowed", "a");
+        body_rejects("let r = &mut a; two(r, r);", "cannot borrow `r` as mutable", "r");
+        body_rejects(
+            "let r = &mut a; two(r, &mut a);",
+            "cannot borrow `a` as mutable: it is already mutably borrowed by `r`",
+            "&mut a",
+        );
+        body_rejects("let r = &mut a; let s = &a;", "cannot borrow `a`: it is already mutably borrowed by `r`", "&a");
+        body_rejects(
+            "let r = &a; let s = &mut a;",
+            "cannot borrow `a` as mutable: it is already borrowed by `r`",
+            "&mut a",
+        );
+        body_rejects("let r = &a; a = 2;", "cannot change `a`: it is already borrowed by `r`", "a");
+        body_rejects("let r = &mut a; let x = a;", "cannot use `a`: it is already mutably borrowed by `r`", "a");
+        body_rejects(
+            "let r = &mut a; let s = r; *r = 1;",
+            "cannot change `r`: it is already mutably borrowed by `s`",
+            "*r",
+        );
+        // Different columns, but the rule is per variable.
+        rejects(
+            "fn g(a: &mut f32, b: &mut f32) {} fn f(p: &mut Particle) { g(&mut p.x, &mut p.y); }",
+            "`p` as mutable",
+            "&mut p.y",
+        );
+        body_rejects(
+            "for p in ps { ps[0].x = 1.0; }",
+            "cannot change `ps`: it is already mutably borrowed by `p`",
+            "ps[0].x",
+        );
+        body_rejects("for p in ps { all(ps); }", "cannot borrow `ps` as mutable", "ps");
+        body_rejects("for p in ps { for q in ps { } }", "it is already mutably borrowed by `p`", "ps");
+        body_rejects("for p in &ps { ps[0].x = 1.0; }", "cannot change `ps`: it is already borrowed by `p`", "ps[0].x");
+
+        body_accepts("two(&mut a, &mut b); read(&a, &a); mixed(&mut a, &b); a = value(&mut a, 1); value(&mut b, a);");
+        body_accepts("let r = &a; let s = &a; let x = a + *r + *s;");
+        body_accepts("if true { let r = &mut a; } else { let s = &mut a; }");
+        body_accepts("if true { let r = &mut a; *r = 1; } a = 2; let r = &mut a; read(r, r);");
+        body_accepts(
+            "for p in &ps { for q in &ps { total += p.x * q.x; } } for p in ps { p.x = ps.len as f32; } all(ps); view(ps);",
+        );
+    }
+
+    #[test]
+    fn simd_loops() {
+        let simd = |stmts: &str| format!("simd for p in ps {{ {stmts} }}");
+        body_rejects(&simd("return;"), "`return` is not allowed inside a `simd for`", "return;");
+        body_rejects(&simd("if p.x > 0.0 { break; }"), "`break` is not allowed", "break;");
+        body_rejects(&simd("continue;"), "`continue` is not allowed", "continue;");
+        body_rejects(&simd("print(p.x);"), "`print` cannot run inside", "print(p.x)");
+        body_rejects(&simd("for i in 0..4 { }"), "put `simd` on the innermost loop", "for i in 0..4 { }");
+        body_rejects(&simd("let s = soa[Particle; 4];"), "cannot be created inside", "soa[Particle; 4]");
+
+        body_rejects(&simd("total = p.x;"), "only with `+=`, `-=` or `*=`", "total");
+        body_rejects(&simd("total /= p.x;"), "only with `+=`, `-=` or `*=`", "total");
+        body_rejects(&simd("total += p.x; total *= 2.0;"), "cannot mix", "total");
+        body_rejects(&simd("total += p.x; p.y = total;"), "can only be read after it", "total");
+        body_rejects(&simd("p.y = total; total += p.x;"), "can only be read after it", "total");
+        body_rejects(&simd("total += total * p.x;"), "can only be read after it", "total");
+        body_rejects(&simd("let r = &mut total;"), "every lane would share it", "&mut total");
+        body_rejects("let r = &mut total; simd for p in ps { *r += p.x; }", "cannot change `r` like this", "*r");
+        body_rejects(
+            "simd for q in ro { ps[0].x += q.x; }",
+            "every lane of this `simd for` writes the same element",
+            "ps[0].x",
+        );
+        body_rejects("for p in ps { simd for q in ro { p.x += q.x; } }", "writes the same element of `p`", "p.x");
+
+        body_accepts(&simd(
+            "let mut t = p.x; t = t * f; t /= 2.0; if t > 1.0 { p.x = half(t); } total -= t; total += 1.0;",
+        ));
+        body_accepts("simd for i in 0..n { ps[i].x = ro[i].x; a *= 2; } total = 1.0; total += 1.0;");
+        body_accepts("for p in ps { total = p.x; if total > 1.0 { return; } }");
+    }
+
+    #[test]
+    fn parallel_loops() {
+        let each = |stmts: &str| format!("parallel for i in 0..n {{ {stmts} }}");
+        body_rejects(&each("return;"), "`return` is not allowed inside a `parallel for`", "return;");
+        body_rejects(&each("while a > 1 { return; }"), "`return` is not allowed inside a `parallel for`", "return;");
+        body_rejects(&each("if a > 1 { break; }"), "`break` is not allowed inside a `parallel for`", "break;");
+        body_rejects(&each("parallel for j in 0..4 { }"), "inside another one", "parallel for j in 0..4 { }");
+        body_accepts(&each("if i == 3 { continue; } while true { break; } print(i, ps.len);"));
+
+        // Two threads must never touch the same memory when one of them writes it.
+        let two = "from two threads at once";
+        body_rejects(&each("ps[0].x = 1.0;"), two, "ps[0].x");
+        body_rejects(&each("ps[i + 1].x = 1.0;"), two, "ps[i + 1].x");
+        body_rejects(&each("ps[i / 2] = ro[i];"), two, "ps[i / 2]");
+        body_rejects(&each("let j = i; ps[j].x = 1.0;"), two, "ps[j].x");
+        body_rejects(&each("for j in 0..n { ps[j].x = 1.0; }"), two, "ps[j].x");
+        body_rejects(&each("simd for j in 0..n { ps[j].x = 1.0; }"), two, "ps[j].x");
+        let shared = "every thread would share it";
+        body_rejects(&each("for p in ps { p.x = 1.0; }"), shared, "ps");
+        body_rejects(&each("simd for p in ps { p.x = 1.0; }"), shared, "ps");
+        body_rejects(&each("for p in &mut ps { }"), shared, "&mut ps");
+        body_rejects(&each("all(ps);"), shared, "ps");
+        body_rejects(&each("let r = &mut ps[i].x;"), shared, "&mut ps[i].x");
+        body_rejects(&each("a += value(&mut b, 1);"), shared, "&mut b");
+        let changing = "another thread could be changing this";
+        body_rejects("parallel for i in 1..n { ps[i].x = ps[i - 1].x; }", changing, "ps[i - 1].x");
+        body_rejects("parallel for i in 1..n { let before = ps[i - 1]; ps[i].x = 1.0; }", changing, "ps[i - 1]");
+        body_rejects(&each("ps[i].x = 1.0; view(ps);"), changing, "ps");
+        body_rejects(&each("for q in &ps { } ps[i].x = 1.0;"), changing, "&ps");
+        body_accepts(&each("ps[i].x = ps[i].y + ro[0].x; let me = ps[i]; view(ro); let r = &ps[i].x;"));
+
+        body_rejects(&each("total = 1.0;"), "inside a `parallel for`: from outside the loop, only a number", "total");
+        body_rejects(&each("total += f; print(total);"), "split across threads in this `parallel for`", "total");
+        body_rejects(&each("total += f; total *= f;"), "cannot mix", "total");
+        body_rejects(&each("simd for q in ro { total += q.x; } b = 2;"), "cannot change `b` like this", "b");
+        body_rejects("let r = &mut total; parallel for i in 0..n { *r += 1.0; }", "cannot change `r` like this", "*r");
+        body_rejects(
+            "parallel simd for p in ps { a = 1; }",
+            "cannot change `a` like this inside a `parallel simd for`",
+            "a",
+        );
+        body_rejects("parallel simd for p in ps { print(p.x); }", "cannot run inside a `simd for`", "print(p.x)");
+
+        body_accepts("parallel for p in ps { p.x += f; total += p.x; while p.y > 2.0 { p.y -= 1.0; break; } }");
+        body_accepts("parallel simd for p in ps { p.x = half(p.x); total += p.x; a -= 1; }");
+        body_accepts(&each("let mut s: f32 = 0.0; simd for q in ro { s += q.x * ps[i].x; } ps[i].y = s; total += s;"));
+        body_accepts(&each("simd for q in ro { total += q.x; }"));
+        body_accepts(&each(
+            "let mut own = soa[Particle; 4]; for p in own { p.x = 1.0; } all(&mut own); own[0].y = 2.0; let mut c = 1; c = 2;
+             value(&mut c, 1);",
+        ));
+        rejects(
+            "fn g(ps: &soa[Particle]) { parallel for p in ps { } } fn f() { simd for i in 0..4 { g(0); } }",
+            "expected `&soa[Particle]`",
+            "0",
+        );
+    }
+
+    #[test]
+    fn compile_time_constants() {
+        accepts(
+            "comptime let N: usize = 2 * HALF; comptime let HALF: usize = half(16);
+             comptime fn half(n: usize) -> usize { return n / 2; }
+             comptime let TABLE = squares(); comptime let ONE = TABLE[1]; comptime let LAST = TABLE[N - 1].x;
+             comptime fn squares() -> soa[Particle; N] {
+                 let mut t = soa[Particle; HALF * 2];
+                 for i in 0..N { t[i].x = (i * i) as f32; }
+                 return t;
+             }
+             fn view(ps: &soa[Particle; N]) -> f32 { return ps[N - 1].x; }
+             fn main() {
+                 let mut ps = soa[Particle; N]; ps[3] = ONE; view(&ps); view(&TABLE); half(3);
+                 simd for i in 0..N { ps[i].x = TABLE[i].x * LAST; }
+                 let N = 1.5; let x = N * 2.0;
+             }",
+        );
+        rejects("comptime let N = N + 1;", "computing `N` needs `N` itself", "N");
+        rejects("comptime let A = B; comptime let B = A;", "computing `A` needs `A` itself", "A");
+        rejects("comptime let N = f(); comptime fn f() -> i32 { return N; }", "computing `N` needs `N` itself", "N");
+        rejects("comptime let N = 1; comptime let N = 2;", "constant `N` is defined twice", "N");
+        rejects("comptime let N: i32 = 1.5;", "expected `i32`, found `f64`", "1.5");
+        rejects("comptime let N = f(); fn f() -> i32 { return 1; }", "`f` is not a `comptime fn`", "f");
+        rejects(
+            "comptime fn g() -> i32 { return f(); } fn f() -> i32 { return 1; }",
+            "`f` is not a `comptime fn`",
+            "f",
+        );
+        rejects("comptime fn f() { print(1); }", "`print` cannot run at compile time", "print(1)");
+        rejects(
+            "comptime fn f() { parallel for i in 0..4 { } }",
+            "cannot run at compile time",
+            "parallel for i in 0..4 { }",
+        );
+        rejects("comptime let N = 1; fn f() { N = 2; }", "cannot change `N`", "N");
+        rejects("comptime let N = f(); comptime fn f() { }", "a constant needs a value, not nothing", "f()");
+        rejects("comptime let N = &1;", "only a variable or a field can be borrowed", "1");
+        rejects("comptime let R = 2; comptime let N = &R;", "a constant needs a value, not `&i32`", "&R");
+
+        rejects("comptime let N = 1 / (2 - 2);", "cannot compute `N` at compile time: division by zero", "1 / (2 - 2)");
+        rejects(
+            "fn f() { let s = soa[Particle; g()]; } comptime fn g() -> f32 { return 1.0; }",
+            "constant integer",
+            "g()",
+        );
+        rejects(
+            "comptime let N = f(4); comptime fn f(n: usize) -> f32 { let t = soa[Particle; 4]; return t[n].x; }",
+            "cannot compute `N` at compile time: index 4 is out of range for length 4",
+            "n",
+        );
+        rejects("comptime let N = f(); comptime fn f() -> i32 { while true { } return 1; }", "takes too long", "true");
+        rejects(
+            "comptime let N = f(); comptime fn f() -> f32 { let t = soa[Particle; 1 << 40]; return t[0].x; }",
+            "too much memory",
+            "soa[Particle; 1 << 40]",
+        );
+
+        let table = "comptime fn t() -> soa[Particle; 2] { let t = soa[Particle; 2]; return t; }";
+        rejects(&format!("{table} fn f() {{ let x = t(); }}"), "only a `comptime let` can store", "t()");
+        rejects("fn t() -> soa[Particle; 2] { }", "a return value cannot be a borrow or a `soa`", "soa[Particle; 2]");
+        rejects("comptime fn t() -> soa[Particle] { }", "needs a length", "soa[Particle]");
+        rejects(
+            "comptime fn t() -> soa[Particle; 3] { let t = soa[Particle; 2]; return t; }",
+            "expected `soa[Particle; 3]`, found `soa[Particle; 2]`",
+            "t",
+        );
+        rejects(
+            "comptime fn t(a: &soa[Particle; 3]) -> soa[Particle; 3] { return *a; }",
+            "by naming the local variable",
+            "*a",
+        );
+    }
+
+    /// The expression that `fn f` returns, as it reaches the code generator.
+    fn returned(src: &str) -> TypedExprKind {
+        run(&format!("{PARTICLE}{src}"), |result| {
+            let module = result.unwrap();
+            let f = module.functions.iter().find(|f| f.name == "f").unwrap();
+            let Some(TypedStmt::Return(Some(e))) = f.body.last() else { panic!() };
+            e.kind.clone()
+        })
+    }
+
+    #[test]
+    fn known_values_leave_no_code() {
+        let fib = "comptime fn fib(n: i32) -> i32 { if n < 2 { return n; } return fib(n - 1) + fib(n - 2); }
+             comptime let TEN = 10; comptime let P = Particle { x: 1.5, y: 2.0, vx: 0.0, vy: 0.0 };
+             comptime let T = comptime { let mut t = soa[Particle; 3]; for p in t { p.x = 2.0; } t };
+             comptime fn sum(ps: &soa[Particle]) -> f32 { let mut s: f32 = 0.0; for p in ps { s += p.x; } return s; }";
+        for (code, value) in [
+            ("-> i32 { return fib(TEN); }", 55),
+            ("-> i32 { return fib(fib(6) + 2); }", 55),
+            ("-> i32 { return comptime { let mut t = 0; for i in 0..TEN { t += i; } t * 2 }; }", 90),
+            ("-> i32 { return comptime { fib(TEN) }; }", 55),
+            ("-> i32 { return TEN; }", 10),
+        ] {
+            assert!(matches!(returned(&format!("{fib} fn f() {code}")), TypedExprKind::Int(n) if n == value), "{code}");
+        }
+        for (code, value) in [("sum(&T)", 6.0), ("P.x", 1.5), ("comptime { let x: f32 = 0.1; x }", 0.1f32 as f64)] {
+            let kind = returned(&format!("{fib} fn f() -> f32 {{ return {code}; }}"));
+            assert!(matches!(kind, TypedExprKind::Float(n) if n as f32 == value as f32), "{code}: {kind:?}");
+        }
+        let kind = returned(
+            "fn f() -> Particle { return comptime { let p = Particle { x: 1.0, y: 2.0, vx: 3.0, vy: 4.0 }; p }; }",
+        );
+        assert!(matches!(&kind, TypedExprKind::Struct(fields) if fields.len() == 4), "{kind:?}");
+        let kind = returned(&format!("{fib} fn f(n: i32) -> i32 {{ return fib(n); }}"));
+        assert!(matches!(kind, TypedExprKind::Call(..)));
+        // Has a loop, so it could not run in the `simd for` itself.
+        accepts(&format!("{fib} fn g(ps: &mut soa[Particle]) {{ simd for p in ps {{ p.x += sum(&T); }} }}"));
+        body_accepts("let s = soa[Particle; comptime { let a: usize = 3; a * 2 }]; view(&s);");
+    }
+
+    #[test]
+    fn comptime_block_errors() {
+        body_rejects("let x = comptime { n };", "a `comptime` block cannot use `n`: it is only known while", "n");
+        body_rejects("let x = comptime { let y = 1; };", "must end with a value", "comptime { let y = 1; }");
+        body_rejects("let x = comptime { };", "must end with a value", "comptime { }");
+        body_rejects("let x = comptime { return 1; 2 };", "has no `return`", "return 1;");
+        body_rejects("let x = comptime { print(1); 2 };", "`print` cannot run at compile time", "print(1)");
+        body_rejects("let x = comptime { half(1.0) };", "`half` is not a `comptime fn`", "half");
+        body_rejects("let x: i32 = comptime { 1.5 };", "expected `i32`, found `f64`", "comptime { 1.5 }");
+        body_rejects(
+            "let x = comptime { let y = 0; 1 / y };",
+            "cannot compute this block at compile time: division",
+            "1 / y",
+        );
+        body_rejects(
+            "let t = comptime { let t = soa[Particle; 2]; t };",
+            "only a `comptime let` can store",
+            "comptime { let t = soa[Particle; 2]; t }",
+        );
+        body_rejects("let y = nope; let x = comptime { y };", "unknown variable `nope`", "nope");
+        rejects("comptime let N: f32 = comptime { 1 };", "found an integer; write `1.0`", "1");
+        rejects("comptime let N: i32 = comptime { true };", "expected `i32`, found `bool`", "comptime { true }");
+        rejects(
+            "comptime fn f(n: i32) -> i32 { return 10 / n; } fn g() { f(0); }",
+            "cannot compute `f` at compile time: division by zero",
+            "10 / n",
+        );
+    }
+
+    #[test]
+    fn reports_every_independent_error() {
+        let src = body(
+            "let x = nope; let y = x + 1; y.z; a = true;
+             if a { b = 1.5; } for i in 0..f { let q = i; } for p in ps { p.z = 1.0; p.x = 2; }
+             let r = &mut c; *r = 2; ro[0].x = f; b = 3;",
+        );
+        let found: Vec<_> = errors(&format!("{PARTICLE}{src} fn g() -> i32 {{ return 1.5; }}"));
+        let at: Vec<_> = found.iter().map(|(_, at)| at.as_str()).collect();
+        // Nothing about `y`, `r` or `q`, which only follow from other mistakes.
+        assert_eq!(at, ["nope", "true", "a", "0", "z", "2", "c", "ro[0].x", "1.5"], "{found:#?}");
+    }
+
+    #[test]
+    fn calls_inside_simd_loops() {
+        let call =
+            |helper: &str| format!("{helper} fn f(ps: &mut soa[Particle]) {{ simd for p in ps {{ p.x = g(p.x); }} }}");
+        let message = "`g` cannot run inside a `simd for`";
+        rejects(&call("fn g(x: f32) -> f32 { while x > 9.0 { } return x; }"), message, "g");
+        rejects(&call("fn g(x: f32) -> f32 { return g(x); }"), message, "g");
+        rejects(&call("fn g(x: f32) -> f32 { print(x); return x; }"), message, "g");
+        rejects(&call("fn g(x: f32) -> f32 { return h(x); } fn h(x: f32) -> f32 { return g(x); }"), message, "g");
+        rejects(
+            &call("fn g(x: f32) -> f32 { let mut y = x; h(&mut y); return y; } fn h(x: &mut f32) { }"),
+            message,
+            "g",
+        );
+        accepts(&call(
+            "fn g(x: f32) -> f32 { if x > 1.0 { return h(x); } return x; } fn h(x: f32) -> f32 { return x * x; }",
+        ));
+    }
+}

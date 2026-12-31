@@ -1,0 +1,1432 @@
+//! Writes a checked module as LLVM IR text.
+//!
+//! Layout: every field of a `soa` is its own 64-byte aligned heap buffer. A borrowed `soa` is passed as one `noalias`
+//! pointer per column plus the length, so LLVM never has to prove that two columns are separate.
+//!
+//! Every operation is defined: integers wrap, shift amounts wrap at the bit width, float-to-integer casts saturate,
+//! and a bad index or an integer division by zero stops the program. The one exception is an index inside `simd for`,
+//! which is not checked.
+//!
+//! A `parallel for` becomes a function that runs one chunk of the loop, called by the thread pool in
+//! `PARALLEL_RUNTIME`.
+
+use std::collections::HashMap;
+use std::fmt::Write;
+
+use crate::ast::{BinaryOp, UnaryOp};
+use crate::comptime::Value;
+use crate::diagnostics::{Span, position};
+use crate::ir::*;
+
+// shortcut: `apx.rt.fail` uses the Windows C runtime's stderr, swap in `dprintf(2, ...)` to build on Linux or macOS.
+// Functions are named `@apx.<name>`. The second dot keeps these helpers apart from any name a program can use.
+const RUNTIME: &str = r#"
+declare ptr @__acrt_iob_func(i32)
+declare i32 @fprintf(ptr, ptr, ...)
+declare i32 @printf(ptr, ...)
+declare void @exit(i32) noreturn
+declare void @Sleep(i32)
+declare noalias ptr @calloc(i64, i64)
+declare void @free(ptr)
+declare i32 @llvm.fptosi.sat.i32.f32(float)
+declare i32 @llvm.fptosi.sat.i32.f64(double)
+declare i64 @llvm.fptosi.sat.i64.f32(float)
+declare i64 @llvm.fptosi.sat.i64.f64(double)
+declare i64 @llvm.fptoui.sat.i64.f32(float)
+declare i64 @llvm.fptoui.sat.i64.f64(double)
+
+@apx.rt.true = private constant [5 x i8] c"true\00"
+@apx.rt.false = private constant [6 x i8] c"false\00"
+@apx.rt.no_memory = private constant [22 x i8] c"error: out of memory\0A\00"
+
+@apx.rt.failing = internal global i8 0
+
+; Prints a message to stderr and stops the program with exit code 101. When several threads fail, the first one reports.
+define internal void @apx.rt.fail(ptr %message, i64 %a, i64 %b) cold noinline noreturn {
+  %failing = atomicrmw xchg ptr @apx.rt.failing, i8 1 seq_cst
+  %first = icmp eq i8 %failing, 0
+  br i1 %first, label %report, label %wait
+wait:
+  call void @Sleep(i32 -1)
+  br label %wait
+report:
+  %stderr = call ptr @__acrt_iob_func(i32 2)
+  call i32 (ptr, ptr, ...) @fprintf(ptr %stderr, ptr %message, i64 %a, i64 %b)
+  call void @exit(i32 101)
+  unreachable
+}
+
+; Zeroed memory at a multiple of 64. The pointer that `free` needs is kept in the 8 bytes before it.
+; `%stagger`, also a multiple of 64, moves the start. Large blocks otherwise all begin at the same offset within a
+; page, where the CPU confuses stores to one column with loads from another. In `apex bench` that made one run in ten
+; take 60% longer.
+define internal noalias align 64 ptr @apx.rt.alloc(i64 %bytes, i64 %stagger) noinline {
+  %extra = add i64 %stagger, 64
+  %size = add i64 %bytes, %extra
+  %raw = call ptr @calloc(i64 1, i64 %size)
+  %failed = icmp eq ptr %raw, null
+  br i1 %failed, label %none, label %some
+none:
+  call void @apx.rt.fail(ptr @apx.rt.no_memory, i64 0, i64 0)
+  unreachable
+some:
+  %address = ptrtoint ptr %raw to i64
+  %past = and i64 %address, 63
+  %skip = sub i64 %extra, %past
+  %buffer = getelementptr inbounds i8, ptr %raw, i64 %skip
+  %header = getelementptr inbounds i8, ptr %buffer, i64 -8
+  store ptr %raw, ptr %header, align 8
+  ret ptr %buffer
+}
+
+define internal void @apx.rt.free(ptr %buffer) noinline {
+  %header = getelementptr inbounds i8, ptr %buffer, i64 -8
+  %raw = load ptr, ptr %header, align 8
+  call void @free(ptr %raw)
+  ret void
+}
+"#;
+
+/// The thread pool, only included in programs with a `parallel for`.
+///
+/// Every loop is cut into 64 chunks, whatever the number of threads, so sums come out the same on every computer. Each
+/// thread starts at its own chunk, which keeps data in the same core's cache from loop to loop, and then helps with
+/// what is left. A chunk is claimed by writing the number of the current loop (`generation`) over an older one. A
+/// thread that wakes up late therefore finds everything claimed, and the main thread never has to wait for it.
+///
+/// There is a thread for every logical processor. On a CPU with fast and slow cores, the slow ones only join loops that
+/// take longer than about 50 microseconds. In `apex bench`, where a loop takes 10, letting them join from the start made
+/// the parallel version slower than a single fast core: chunks they had worked on had to move between caches.
+// shortcut: Windows only, and one processor group (64 logical processors), use pthreads or more groups when needed.
+const PARALLEL_RUNTIME: &str = r#"
+declare i32 @WaitOnAddress(ptr, ptr, i64, i32)
+declare void @WakeByAddressAll(ptr)
+declare void @WakeByAddressSingle(ptr)
+declare ptr @CreateThread(ptr, i64, ptr, ptr, i32, ptr)
+declare ptr @GetCurrentProcess()
+declare i32 @GetProcessAffinityMask(ptr, ptr, ptr)
+declare ptr @GetCurrentThread()
+declare i64 @SetThreadAffinityMask(ptr, i64)
+declare i32 @GetLogicalProcessorInformationEx(i32, ptr, ptr)
+declare i64 @llvm.ctpop.i64(i64)
+declare i64 @llvm.readcyclecounter()
+declare void @llvm.x86.sse2.pause()
+
+; Each on a cache line of its own, since different threads write them.
+@apx.rt.generation = internal global i64 0, align 64
+@apx.rt.finished = internal global i64 0, align 64
+@apx.rt.claims = internal global [64 x i64] zeroinitializer, align 64
+; The last loop that the slow cores were called to.
+@apx.rt.called = internal global i64 0, align 64
+@apx.rt.body = internal global ptr null, align 64
+@apx.rt.context = internal global ptr null
+@apx.rt.started = internal global i8 0
+@apx.rt.busy = internal global i8 0
+
+; Runs `%body(%context, chunk)` for the chunks 0 to 63. Inside another parallel loop, simply one after the other.
+define internal void @apx.rt.parallel(ptr %body, ptr %context) noinline {
+entry:
+  %busy = load i8, ptr @apx.rt.busy
+  %nested = icmp ne i8 %busy, 0
+  br i1 %nested, label %serial, label %prepare
+serial:
+  %chunk = phi i64 [ 0, %entry ], [ %chunk.next, %serial ]
+  call void %body(ptr %context, i64 %chunk)
+  %chunk.next = add i64 %chunk, 1
+  %more = icmp ult i64 %chunk.next, 64
+  br i1 %more, label %serial, label %end
+prepare:
+  store i8 1, ptr @apx.rt.busy
+  %running = load i8, ptr @apx.rt.started
+  %started = icmp ne i8 %running, 0
+  br i1 %started, label %publish, label %start
+start:
+  call void @apx.rt.start_threads()
+  br label %publish
+publish:
+  store atomic ptr %body, ptr @apx.rt.body monotonic, align 8
+  store atomic ptr %context, ptr @apx.rt.context monotonic, align 8
+  store atomic i64 0, ptr @apx.rt.finished monotonic, align 8
+  %old = load atomic i64, ptr @apx.rt.generation monotonic, align 8
+  %generation = add i64 %old, 1
+  %swapped = atomicrmw xchg ptr @apx.rt.generation, i64 %generation seq_cst
+  call void @WakeByAddressAll(ptr @apx.rt.generation)
+  call void @apx.rt.work(i64 %generation, i64 0, i1 true)
+  br label %check
+check:
+  %finished = load atomic i64, ptr @apx.rt.finished acquire, align 8
+  %all = icmp eq i64 %finished, 64
+  br i1 %all, label %done, label %wait
+wait:
+  call void @apx.rt.wait(ptr @apx.rt.finished, i64 %finished)
+  br label %check
+done:
+  store i8 0, ptr @apx.rt.busy
+  br label %end
+end:
+  ret void
+}
+
+; Claims and runs chunks until none are left, starting at chunk `%first`. The main thread also watches the time.
+define internal void @apx.rt.work(i64 %generation, i64 %first, i1 %main) {
+entry:
+  ; A late thread may read the next loop's values here, but then it cannot claim anything.
+  %body = load atomic ptr, ptr @apx.rt.body monotonic, align 8
+  %context = load atomic ptr, ptr @apx.rt.context monotonic, align 8
+  %begin = call i64 @llvm.readcyclecounter()
+  br label %next
+next:
+  %offset = phi i64 [ 0, %entry ], [ %offset.next, %skip ]
+  %done = phi i64 [ 0, %entry ], [ %done.next, %skip ]
+  %over = icmp eq i64 %offset, 64
+  br i1 %over, label %report, label %look
+look:
+  %sum = add i64 %first, %offset
+  %chunk = and i64 %sum, 63
+  %claim = getelementptr inbounds [64 x i64], ptr @apx.rt.claims, i64 0, i64 %chunk
+  %seen = load atomic i64, ptr %claim monotonic, align 8
+  %free = icmp ult i64 %seen, %generation
+  br i1 %free, label %try, label %skip
+try:
+  %swap = cmpxchg ptr %claim, i64 %seen, i64 %generation acq_rel monotonic, align 8
+  %won = extractvalue { i64, i1 } %swap, 1
+  br i1 %won, label %run, label %skip
+run:
+  call void %body(ptr %context, i64 %chunk)
+  %done.more = add i64 %done, 1
+  br i1 %main, label %clock, label %skip
+clock:
+  %now = call i64 @llvm.readcyclecounter()
+  %spent = sub i64 %now, %begin
+  %long = icmp ugt i64 %spent, 100000
+  br i1 %long, label %remember, label %skip
+remember:
+  %called = load atomic i64, ptr @apx.rt.called monotonic, align 8
+  %fresh = icmp ne i64 %called, %generation
+  br i1 %fresh, label %call, label %skip
+call:
+  %swapped = atomicrmw xchg ptr @apx.rt.called, i64 %generation seq_cst
+  call void @WakeByAddressAll(ptr @apx.rt.called)
+  br label %skip
+skip:
+  %done.next = phi i64 [ %done, %look ], [ %done, %try ], [ %done.more, %run ], [ %done.more, %clock ], [ %done.more, %remember ], [ %done.more, %call ]
+  %offset.next = add i64 %offset, 1
+  br label %next
+report:
+  %any = icmp ne i64 %done, 0
+  br i1 %any, label %count, label %end
+count:
+  %before = atomicrmw add ptr @apx.rt.finished, i64 %done acq_rel
+  %after = add i64 %before, %done
+  %last = icmp eq i64 %after, 64
+  br i1 %last, label %wake, label %end
+wake:
+  call void @WakeByAddressSingle(ptr @apx.rt.finished)
+  br label %end
+end:
+  ret void
+}
+
+; Returns once the value at `%address` is no longer `%old`. Loops often follow each other closely and waking a sleeping
+; thread is slow, so this first watches the value for a moment.
+define internal void @apx.rt.wait(ptr %address, i64 %old) {
+entry:
+  %copy = alloca i64, align 8
+  store i64 %old, ptr %copy, align 8
+  br label %watch
+watch:
+  %round = phi i64 [ 0, %entry ], [ %round.next, %pause ]
+  %now = load atomic i64, ptr %address acquire, align 8
+  %changed = icmp ne i64 %now, %old
+  br i1 %changed, label %end, label %pause
+pause:
+  call void @llvm.x86.sse2.pause()
+  %round.next = add i64 %round, 1
+  %again = icmp ult i64 %round.next, 2000
+  br i1 %again, label %watch, label %sleep
+sleep:
+  %slept = call i32 @WaitOnAddress(ptr %address, ptr %copy, i64 8, i32 -1)
+  %then = load atomic i64, ptr %address acquire, align 8
+  %woken = icmp ne i64 %then, %old
+  br i1 %woken, label %end, label %sleep
+end:
+  ret void
+}
+
+; Works on every loop whose number appears at `%bell`.
+define internal void @apx.rt.serve(ptr %bell, i64 %first) noreturn {
+entry:
+  br label %loop
+loop:
+  %seen = phi i64 [ 0, %entry ], [ %generation, %loop ]
+  call void @apx.rt.wait(ptr %bell, i64 %seen)
+  %generation = load atomic i64, ptr %bell acquire, align 8
+  call void @apx.rt.work(i64 %generation, i64 %first, i1 false)
+  br label %loop
+}
+
+define internal i32 @apx.rt.fast_worker(ptr %argument) {
+  %first = ptrtoint ptr %argument to i64
+  call void @apx.rt.serve(ptr @apx.rt.generation, i64 %first)
+  unreachable
+}
+
+define internal i32 @apx.rt.slow_worker(ptr %argument) {
+  %first = ptrtoint ptr %argument to i64
+  call void @apx.rt.serve(ptr @apx.rt.called, i64 %first)
+  unreachable
+}
+
+define internal void @apx.rt.start_threads() {
+entry:
+  %mask = alloca i64, align 8
+  %system = alloca i64, align 8
+  store i64 0, ptr %mask, align 8
+  %process = call ptr @GetCurrentProcess()
+  %known = call i32 @GetProcessAffinityMask(ptr %process, ptr %mask, ptr %system)
+  %allowed = load i64, ptr %mask, align 8
+  %fastest = call i64 @apx.rt.fast_processors()
+  %both = and i64 %allowed, %fastest
+  %none = icmp eq i64 %both, 0
+  %fast = select i1 %none, i64 %allowed, i64 %both
+  %others = xor i64 %fast, -1
+  %slow = and i64 %allowed, %others
+  store i8 1, ptr @apx.rt.started
+  ; The main thread is the first of the fast ones.
+  %main = call ptr @GetCurrentThread()
+  %moved = call i64 @SetThreadAffinityMask(ptr %main, i64 %fast)
+  call void @apx.rt.start(ptr @apx.rt.fast_worker, i64 1, i64 %fast)
+  call void @apx.rt.start(ptr @apx.rt.slow_worker, i64 0, i64 %slow)
+  ret void
+}
+
+; Starts a thread for each processor in `%mask`, except for the first `%from`. If Windows refuses, the others do the work.
+define internal void @apx.rt.start(ptr %code, i64 %from, i64 %mask) {
+entry:
+  %count = call i64 @llvm.ctpop.i64(i64 %mask)
+  br label %next
+next:
+  %thread = phi i64 [ %from, %entry ], [ %thread.next, %create ]
+  %more = icmp ult i64 %thread, %count
+  br i1 %more, label %create, label %end
+create:
+  %scaled = mul i64 %thread, 64
+  %first = udiv i64 %scaled, %count
+  %argument = inttoptr i64 %first to ptr
+  %handle = call ptr @CreateThread(ptr null, i64 0, ptr %code, ptr %argument, i32 0, ptr null)
+  %moved = call i64 @SetThreadAffinityMask(ptr %handle, i64 %mask)
+  %thread.next = add i64 %thread, 1
+  br label %next
+end:
+  ret void
+}
+
+; Bit mask of the processors in the highest efficiency class, or 0 if Windows does not say.
+define internal i64 @apx.rt.fast_processors() {
+entry:
+  %buffer = alloca [16384 x i8], align 8
+  %size = alloca i32, align 4
+  store i32 16384, ptr %size, align 4
+  %ok = call i32 @GetLogicalProcessorInformationEx(i32 0, ptr %buffer, ptr %size)
+  %failed = icmp eq i32 %ok, 0
+  %written = load i32, ptr %size, align 4
+  %end = select i1 %failed, i32 0, i32 %written
+  br label %next
+next:
+  %at = phi i32 [ 0, %entry ], [ %at.next, %core ]
+  %best = phi i8 [ 0, %entry ], [ %best.next, %core ]
+  %mask = phi i64 [ 0, %entry ], [ %mask.next, %core ]
+  %more = icmp ult i32 %at, %end
+  br i1 %more, label %core, label %done
+core:
+  ; One SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX for each core: size at 4, efficiency class at 9, processors at 32.
+  %info = getelementptr inbounds i8, ptr %buffer, i32 %at
+  %info.size = getelementptr inbounds i8, ptr %info, i32 4
+  %info.class = getelementptr inbounds i8, ptr %info, i32 9
+  %info.mask = getelementptr inbounds i8, ptr %info, i32 32
+  %bytes = load i32, ptr %info.size, align 4
+  %class = load i8, ptr %info.class, align 1
+  %processors = load i64, ptr %info.mask, align 8
+  %better = icmp ugt i8 %class, %best
+  %same = icmp eq i8 %class, %best
+  %joined = or i64 %mask, %processors
+  %kept = select i1 %same, i64 %joined, i64 %mask
+  %mask.next = select i1 %better, i64 %processors, i64 %kept
+  %best.next = select i1 %better, i8 %class, i8 %best
+  %at.next = add i32 %at, %bytes
+  br label %next
+done:
+  ret i64 %mask
+}
+
+; First and last (excluded) pass of one of the 64 chunks of `%len` passes. In long loops, chunks start at multiples of
+; 16 passes, so that two threads do not write to the same cache line.
+define internal { i64, i64 } @apx.rt.chunk(i64 %len, i64 %chunk) alwaysinline {
+  %whole = lshr i64 %len, 6
+  %rest = and i64 %len, 63
+  %some = icmp ne i64 %rest, 0
+  %one = zext i1 %some to i64
+  %exact = add i64 %whole, %one
+  %up = add i64 %exact, 15
+  %rounded = and i64 %up, -16
+  %long = icmp uge i64 %len, 1024
+  %size = select i1 %long, i64 %rounded, i64 %exact
+  %at = mul i64 %size, %chunk
+  %first = call i64 @llvm.umin.i64(i64 %at, i64 %len)
+  %left = sub i64 %len, %first
+  %take = call i64 @llvm.umin.i64(i64 %size, i64 %left)
+  %last = add i64 %first, %take
+  %half = insertvalue { i64, i64 } poison, i64 %first, 0
+  %range = insertvalue { i64, i64 } %half, i64 %last, 1
+  ret { i64, i64 } %range
+}
+"#;
+
+const METADATA: &str = r#"
+!llvm.linker.options = !{!0}
+!0 = !{!"/DEFAULTLIB:legacy_stdio_definitions.lib", !"/DEFAULTLIB:synchronization.lib"}
+!1 = !{!"llvm.loop.vectorize.enable", i1 true}
+"#;
+
+/// `path` and `src` are only used for the locations in runtime error messages.
+pub fn generate(module: &TypedModule, path: &str, src: &str) -> String {
+    let mut output = Output {
+        path,
+        src,
+        texts: String::new(),
+        next_text: 0,
+        functions: String::new(),
+        next_parallel: 0,
+        loops: String::new(),
+        next_loop: 2,
+    };
+    // A function that returns a `soa` only ever runs inside the compiler.
+    for f in module.functions.iter().filter(|f| !matches!(f.ret.base, Base::Soa { .. })) {
+        Writer::new(module, f, &mut output).function();
+    }
+
+    let mut out = format!("; Generated by apex from {path}\n\n");
+    for s in &module.structs {
+        let fields: Vec<_> = s.fields.iter().map(|f| memory_type(module, f.ty)).collect();
+        out += &format!("%{} = type {{ {} }}\n", s.name, fields.join(", "));
+    }
+    for (id, constant) in module.constants.iter().enumerate() {
+        constant_data(module, id, constant, &mut out);
+    }
+    out += RUNTIME;
+    out += &math_declarations();
+    if output.next_parallel > 0 {
+        out += PARALLEL_RUNTIME;
+    }
+    out += &output.texts;
+    out += &output.functions;
+    if let Some(main) = module.functions.iter().find(|f| f.name == "main") {
+        out += "\ndefine i32 @main() {\n";
+        out += match main.ret.base {
+            Base::Nothing => "  call void @apx.main()\n  ret i32 0\n}\n",
+            _ => "  %code = call i32 @apx.main()\n  ret i32 %code\n}\n",
+        };
+    }
+    out += METADATA;
+    out += &output.loops;
+    out
+}
+
+/// LLVM's name for a math function on `ty`, without the type at the end.
+fn intrinsic(function: Math, ty: Ty) -> &'static str {
+    match (function, ty.base) {
+        (Math::Sqrt, _) => "sqrt",
+        (Math::Floor, _) => "floor",
+        (Math::Ceil, _) => "ceil",
+        (Math::Sin, _) => "sin",
+        (Math::Cos, _) => "cos",
+        (Math::Exp, _) => "exp",
+        (Math::Ln, _) => "log",
+        (Math::Pow, _) => "pow",
+        (Math::Fma, _) => "fma",
+        (Math::Abs, Base::F32 | Base::F64) => "fabs",
+        (Math::Min, Base::F32 | Base::F64) => "minnum",
+        (Math::Max, Base::F32 | Base::F64) => "maxnum",
+        (Math::Abs, _) => "abs",
+        (Math::Min, Base::Usize) => "umin",
+        (Math::Max, Base::Usize) => "umax",
+        (Math::Min, _) => "smin",
+        (Math::Max, _) => "smax",
+    }
+}
+
+fn math_declarations() -> String {
+    let mut out = String::new();
+    for (ty, bits) in [("float", "f32"), ("double", "f64")] {
+        for name in ["sqrt", "fabs", "floor", "ceil", "sin", "cos", "exp", "log"] {
+            writeln!(out, "declare {ty} @llvm.{name}.{bits}({ty})").unwrap();
+        }
+        for name in ["pow", "minnum", "maxnum"] {
+            writeln!(out, "declare {ty} @llvm.{name}.{bits}({ty}, {ty})").unwrap();
+        }
+        writeln!(out, "declare {ty} @llvm.fma.{bits}({ty}, {ty}, {ty})").unwrap();
+    }
+    for ty in ["i32", "i64"] {
+        for name in ["smin", "smax", "umin", "umax"] {
+            writeln!(out, "declare {ty} @llvm.{name}.{ty}({ty}, {ty})").unwrap();
+        }
+        writeln!(out, "declare {ty} @llvm.abs.{ty}({ty}, i1)").unwrap();
+    }
+    out
+}
+
+/// Each `comptime let` is stored in the program ready to use, like a variable of its type.
+fn constant_data(module: &TypedModule, id: ConstantId, constant: &Constant, out: &mut String) {
+    let name = constant_name(id, constant);
+    let (Value::Soa { len, columns }, Base::Soa { element, .. }) = (&constant.value, constant.ty.base) else {
+        let align = align(module, constant.ty);
+        return writeln!(
+            out,
+            "{name} = internal constant {}, align {align}",
+            data(module, constant.ty, &constant.value)
+        )
+        .unwrap();
+    };
+    for (field, column) in module.structs[element].fields.iter().zip(columns) {
+        let values: Vec<_> = column.iter().map(|value| data(module, field.ty, value)).collect();
+        let (ty, values) = (memory_type(module, field.ty), values.join(", "));
+        writeln!(out, "{name}.{} = internal constant [{len} x {ty}] [{values}], align 64", field.name).unwrap();
+    }
+}
+
+fn constant_name(id: ConstantId, constant: &Constant) -> String {
+    format!("@apx.constant.{id}.{}", constant.name)
+}
+
+/// A type and a value of it, as they are in memory.
+fn data(module: &TypedModule, ty: Ty, value: &Value) -> String {
+    let text = match (value, ty.base) {
+        (Value::Int(n), _) => n.to_string(),
+        (Value::Bool(b), _) => (*b as u8).to_string(),
+        (Value::Float(n), _) => float(*n, ty),
+        (Value::Struct(values), Base::Struct(id)) => {
+            let fields = module.structs[id].fields.iter().zip(values);
+            let fields: Vec<_> = fields.map(|(field, value)| data(module, field.ty, value)).collect();
+            format!("{{ {} }}", fields.join(", "))
+        }
+        _ => unreachable!("sema only stores numbers, `bool`s, structs and `soa`s"),
+    };
+    format!("{} {text}", memory_type(module, ty))
+}
+
+fn value_type(module: &TypedModule, ty: Ty) -> String {
+    if ty.by != By::Value {
+        return "ptr".into();
+    }
+    match ty.base {
+        Base::Nothing => "void".into(),
+        Base::I32 => "i32".into(),
+        Base::I64 | Base::Usize => "i64".into(),
+        Base::F32 => "float".into(),
+        Base::F64 => "double".into(),
+        Base::Bool => "i1".into(),
+        Base::Struct(id) => format!("%{}", module.structs[id].name),
+        Base::Soa { .. } => unreachable!("a `soa` is only handled through its columns"),
+    }
+}
+
+/// Like C, a `bool` takes a whole byte in memory, so columns of them can be vectorized.
+fn memory_type(module: &TypedModule, ty: Ty) -> String {
+    if ty == Ty::BOOL { "i8".into() } else { value_type(module, ty) }
+}
+
+/// For scalars, also the size.
+fn align(module: &TypedModule, ty: Ty) -> u64 {
+    match ty.base {
+        _ if ty.by != By::Value => 8,
+        Base::Bool | Base::Nothing => 1,
+        Base::I32 | Base::F32 => 4,
+        Base::Struct(id) => module.structs[id].fields.iter().map(|f| align(module, f.ty)).max().unwrap_or(1),
+        _ => 8,
+    }
+}
+
+/// What all functions add to.
+struct Output<'m> {
+    path: &'m str,
+    src: &'m str,
+    /// Messages and formats for `printf`, as global constants.
+    texts: String,
+    next_text: usize,
+    functions: String,
+    next_parallel: usize,
+    /// Metadata of the vectorized loops.
+    loops: String,
+    next_loop: usize,
+}
+
+impl Output<'_> {
+    /// `message` is a `printf` format that may use two integers. Returns the constant's name.
+    fn error(&mut self, message: &str, span: Span) -> String {
+        let (line, col) = position(self.src, span.start);
+        self.text(&format!("error: {message}\n --> {}:{line}:{col}\n", self.path.replace('%', "%%")))
+    }
+
+    fn text(&mut self, text: &str) -> String {
+        let mut escaped = String::new();
+        for b in text.bytes() {
+            match b {
+                b' '..=b'~' if b != b'"' && b != b'\\' => escaped.push(b as char),
+                _ => write!(escaped, "\\{b:02X}").unwrap(),
+            }
+        }
+        let name = format!("@apx.text.{}", self.next_text);
+        self.next_text += 1;
+        let size = text.len() + 1;
+        writeln!(self.texts, "{name} = private constant [{size} x i8] c\"{escaped}\\00\"").unwrap();
+        name
+    }
+}
+
+/// Where a local lives.
+#[derive(Clone)]
+enum Slot {
+    /// Stack slot of a scalar or struct.
+    Stack(String),
+    /// A borrow. It can never be reassigned, so the pointer itself is enough.
+    Pointer(String),
+    /// A `soa` or a borrow of one.
+    Columns { columns: Vec<String>, len: String },
+}
+
+/// Labels that `continue` and `break` go to, and how many blocks of `owned` stay alive there.
+struct Jump {
+    next: String,
+    end: String,
+    depth: usize,
+}
+
+/// Writes one function.
+struct Writer<'w, 'm> {
+    module: &'w TypedModule<'m>,
+    function: &'w TypedFunction<'m>,
+    output: &'w mut Output<'m>,
+    /// Stack slots, which belong at the start: inside a loop, each pass would take more stack.
+    allocas: String,
+    out: String,
+    /// Locals that have been declared so far.
+    slots: HashMap<LocalId, Slot>,
+    next_name: usize,
+    /// Label of the block being written, for `phi`.
+    block: String,
+    /// The current block has ended, so whatever follows cannot be reached.
+    terminated: bool,
+    /// Buffers to free, for each enclosing block.
+    owned: Vec<Vec<String>>,
+    /// How many buffers this function has allocated so far.
+    buffers: usize,
+    jumps: Vec<Jump>,
+    in_simd: bool,
+}
+
+impl<'w, 'm> Writer<'w, 'm> {
+    fn new(module: &'w TypedModule<'m>, function: &'w TypedFunction<'m>, output: &'w mut Output<'m>) -> Self {
+        Writer {
+            module,
+            function,
+            output,
+            allocas: String::new(),
+            out: String::new(),
+            slots: HashMap::new(),
+            next_name: 0,
+            block: "entry".into(),
+            terminated: false,
+            owned: Vec::new(),
+            buffers: 0,
+            jumps: Vec::new(),
+            in_simd: false,
+        }
+    }
+
+    fn line(&mut self, text: &str) {
+        writeln!(self.out, "  {text}").unwrap();
+    }
+
+    /// Writes an instruction and returns the name of its result.
+    fn value(&mut self, instruction: &str) -> String {
+        self.next_name += 1;
+        let name = format!("%t{}", self.next_name);
+        self.line(&format!("{name} = {instruction}"));
+        name
+    }
+
+    /// Always `word.word.number`, a shape that no local variable's name has.
+    fn new_label(&mut self, name: &str) -> String {
+        self.next_name += 1;
+        format!("{name}.{}", self.next_name)
+    }
+
+    fn start_block(&mut self, label: String) {
+        writeln!(self.out, "{label}:").unwrap();
+        self.block = label;
+        self.terminated = false;
+    }
+
+    fn jump(&mut self, label: &str) {
+        if !self.terminated {
+            self.line(&format!("br label %{label}"));
+            self.terminated = true;
+        }
+    }
+
+    fn branch(&mut self, cond: &str, yes: &str, no: &str) {
+        self.line(&format!("br i1 {cond}, label %{yes}, label %{no}"));
+        self.terminated = true;
+    }
+
+    /// Stops the program with `message` unless `ok` holds.
+    fn require(&mut self, ok: &str, message: &str, args: [&str; 2], span: Span) {
+        let (good, bad) = (self.new_label("check.ok"), self.new_label("check.fail"));
+        self.branch(ok, &good, &bad);
+        self.start_block(bad);
+        let message = self.output.error(message, span);
+        self.line(&format!("call void @apx.rt.fail(ptr {message}, i64 {}, i64 {})", args[0], args[1]));
+        self.line("unreachable");
+        self.start_block(good);
+    }
+
+    fn value_type(&self, ty: Ty) -> String {
+        value_type(self.module, ty)
+    }
+
+    fn memory_type(&self, ty: Ty) -> String {
+        memory_type(self.module, ty)
+    }
+
+    fn field_type(&self, id: StructId, field: usize) -> Ty {
+        self.module.structs[id].fields[field].ty
+    }
+
+    // ---- Functions and statements ----
+
+    fn function(mut self) {
+        let f = self.function;
+        let mut params = Vec::new();
+        for (id, param) in f.params.iter().enumerate() {
+            let noalias = if param.noalias { " noalias" } else { "" };
+            let readonly = if param.readonly { " readonly" } else { "" };
+            params.extend(self.param(id, &format!("{noalias}{readonly}")));
+        }
+        self.stmts(&f.body);
+        if !self.terminated {
+            self.line("ret void");
+        }
+        let (kind, name) = (if f.comptime { "comptime fn" } else { "fn" }, f.name);
+        let ret = self.value_type(f.ret);
+        self.finish(&format!("; {kind} {name}\ndefine {ret} @apx.{name}({})", params.join(", ")));
+    }
+
+    fn finish(self, header: &str) {
+        let (allocas, code) = (self.allocas, self.out);
+        write!(self.output.functions, "\n{header} {{\nentry:\n{allocas}{code}}}\n").unwrap();
+    }
+
+    fn local_name(&self, id: LocalId) -> String {
+        format!("%{}.{id}", self.function.locals[id].name)
+    }
+
+    /// Names for the column pointers and the length of a `soa` local.
+    fn column_names(&self, id: LocalId, element: StructId) -> (Vec<String>, String) {
+        let fields = &self.module.structs[element].fields;
+        let columns = fields.iter().map(|f| format!("{}.{}", self.local_name(id), f.name)).collect();
+        (columns, format!("%len.{}.{id}", self.function.locals[id].name))
+    }
+
+    /// Declares a local that arrives as a parameter, or for a `soa` as several. `attributes` are for pointers.
+    fn param(&mut self, id: LocalId, attributes: &str) -> Vec<String> {
+        let ty = self.function.locals[id].ty;
+        let name = self.local_name(id);
+        if let Base::Soa { element, .. } = ty.base {
+            let (columns, len) = self.column_names(id, element);
+            let mut params: Vec<_> = columns.iter().map(|c| format!("ptr{attributes} align 64 {c}")).collect();
+            params.push(format!("i64 {len}"));
+            self.slots.insert(id, Slot::Columns { columns, len });
+            return params;
+        }
+        if ty.by != By::Value {
+            self.slots.insert(id, Slot::Pointer(name.clone()));
+            return vec![format!("ptr{attributes} align {} {name}", align(self.module, Ty::value(ty.base)))];
+        }
+        let slot = self.stack_slot(id);
+        self.store(&slot, ty, &format!("{name}.arg"));
+        vec![format!("{} {name}.arg", self.value_type(ty))]
+    }
+
+    /// Types and values that make the local available in another function that declares it with `param`.
+    fn pass(&mut self, id: LocalId) -> Vec<(String, String)> {
+        match self.slot(id) {
+            Slot::Columns { columns, len } => {
+                let columns = columns.into_iter().map(|column| ("ptr".into(), column));
+                columns.chain([("i64".into(), len)]).collect()
+            }
+            Slot::Pointer(pointer) => vec![("ptr".into(), pointer)],
+            Slot::Stack(slot) => {
+                let ty = self.function.locals[id].ty;
+                vec![(self.value_type(ty), self.load(&slot, ty))]
+            }
+        }
+    }
+
+    fn stack_slot(&mut self, id: LocalId) -> String {
+        let (name, ty) = (self.local_name(id), self.function.locals[id].ty);
+        self.alloca(&name, &self.memory_type(ty), align(self.module, ty));
+        self.slots.insert(id, Slot::Stack(name.clone()));
+        name
+    }
+
+    fn alloca(&mut self, name: &str, ty: &str, align: u64) {
+        writeln!(self.allocas, "  {name} = alloca {ty}, align {align}").unwrap();
+    }
+
+    fn slot(&self, id: LocalId) -> Slot {
+        let Some(constant_id) = self.function.locals[id].constant else { return self.slots[&id].clone() };
+        let constant = &*self.module.constants[constant_id];
+        let name = constant_name(constant_id, constant);
+        match constant.ty.base {
+            Base::Soa { element, len: Some(len) } => {
+                let fields = &self.module.structs[element].fields;
+                let columns = fields.iter().map(|f| format!("{name}.{}", f.name)).collect();
+                Slot::Columns { columns, len: len.to_string() }
+            }
+            _ => Slot::Stack(name),
+        }
+    }
+
+    fn stmts(&mut self, stmts: &[TypedStmt]) {
+        self.owned.push(Vec::new());
+        for s in stmts {
+            if self.terminated {
+                break;
+            }
+            self.stmt(s);
+        }
+        if !self.terminated {
+            self.free_down_to(self.owned.len() - 1);
+        }
+        self.owned.pop();
+    }
+
+    /// Frees the buffers of every block deeper than `depth`, for the path being written.
+    fn free_down_to(&mut self, depth: usize) {
+        for buffer in self.owned[depth..].concat().iter().rev() {
+            self.line(&format!("call void @apx.rt.free(ptr {buffer})"));
+        }
+    }
+
+    fn stmt(&mut self, s: &TypedStmt) {
+        match s {
+            TypedStmt::Let { local, value } => self.let_stmt(*local, value),
+            TypedStmt::Assign { target, op, value, reduction } => self.assign(target, *op, value, *reduction),
+            TypedStmt::Expr(e) => {
+                // An unused borrow has no effect, and a borrowed `soa` is not a single value.
+                if e.ty.by == By::Value {
+                    self.expr(e);
+                }
+            }
+            TypedStmt::Return(value) => {
+                let value = value.as_ref().map(|e| format!("{} {}", self.value_type(e.ty), self.expr(e)));
+                self.free_down_to(0);
+                self.line(&format!("ret {}", value.as_deref().unwrap_or("void")));
+                self.terminated = true;
+            }
+            TypedStmt::If { cond, then, otherwise } => {
+                let (yes, no, end) = (self.new_label("if.then"), self.new_label("if.else"), self.new_label("if.end"));
+                let cond = self.expr(cond);
+                self.branch(&cond, &yes, &no);
+                self.start_block(yes);
+                self.stmts(then);
+                let mut reaches_end = !self.terminated;
+                self.jump(&end);
+                self.start_block(no);
+                self.stmts(otherwise);
+                reaches_end |= !self.terminated;
+                self.jump(&end);
+                if reaches_end {
+                    self.start_block(end);
+                }
+            }
+            TypedStmt::While { cond, body } => {
+                let (test, inside, end) =
+                    (self.new_label("while.cond"), self.new_label("while.body"), self.new_label("while.end"));
+                self.jump(&test);
+                self.start_block(test.clone());
+                let cond = self.expr(cond);
+                self.branch(&cond, &inside, &end);
+                self.start_block(inside);
+                self.jumps.push(Jump { next: test.clone(), end: end.clone(), depth: self.owned.len() });
+                self.stmts(body);
+                self.jumps.pop();
+                self.jump(&test);
+                self.start_block(end);
+            }
+            TypedStmt::For { index, start, end, body, simd, reductions, parallel } => {
+                let range = [self.expr(start), self.expr(end)];
+                match parallel {
+                    Some(captures) => self.parallel_loop(*index, &range, body, *simd, reductions, captures),
+                    None => self.counted_loop(*index, &range, body, simd.then_some(reductions)),
+                }
+            }
+            TypedStmt::Break | TypedStmt::Continue => {
+                let jump = self.jumps.last().expect("sema only allows this inside a loop");
+                let (depth, label) = (jump.depth, if matches!(s, TypedStmt::Break) { &jump.end } else { &jump.next });
+                let label = label.clone();
+                self.free_down_to(depth);
+                self.jump(&label);
+            }
+        }
+    }
+
+    fn let_stmt(&mut self, local: LocalId, value: &TypedExpr) {
+        match (&value.kind, value.ty) {
+            // shortcut: always on the heap, use the stack for small fixed sizes if allocation shows up in a profile.
+            (TypedExprKind::Soa, Ty { base: Base::Soa { element, len: Some(n) }, .. }) => {
+                let (columns, _) = self.column_names(local, element);
+                for (field, column) in columns.iter().enumerate() {
+                    let bytes = n * align(self.module, self.field_type(element, field));
+                    let stagger = self.buffers % 64 * 64;
+                    self.buffers += 1;
+                    self.line(&format!(
+                        "{column} = call noalias align 64 ptr @apx.rt.alloc(i64 {bytes}, i64 {stagger})"
+                    ));
+                }
+                self.owned.last_mut().expect("inside a block").extend(columns.iter().cloned());
+                self.slots.insert(local, Slot::Columns { columns, len: n.to_string() });
+            }
+            (TypedExprKind::Borrow(place), Ty { base: Base::Soa { .. }, .. }) => {
+                let (columns, len) = self.columns(place);
+                self.slots.insert(local, Slot::Columns { columns, len });
+            }
+            (_, ty) => {
+                let value = self.expr(value);
+                if ty.by == By::Value {
+                    let slot = self.stack_slot(local);
+                    self.store(&slot, ty, &value);
+                } else {
+                    self.slots.insert(local, Slot::Pointer(value));
+                }
+            }
+        }
+    }
+
+    fn assign(&mut self, target: &Place, op: Option<BinaryOp>, value: &TypedExpr, reduction: bool) {
+        let mut flags = "";
+        let new = match &value.kind {
+            // `total += a * b` can only become one fused multiply-add if the multiplication allows it as well.
+            TypedExprKind::Binary(BinaryOp::Mul, l, r) if reduction && value.ty.is_float() => {
+                flags = "reassoc contract ";
+                let (l, r) = (self.expr(l), self.expr(r));
+                self.binary(BinaryOp::Mul, value.ty, &l, &r, "contract ", value.span)
+            }
+            _ => self.expr(value),
+        };
+        if reduction && value.ty.is_float() {
+            flags = "reassoc contract ";
+        }
+        if let Some(Step::Element(index)) = target.path.last() {
+            let (columns, index) = self.element(target, index);
+            let Base::Struct(id) = target.ty.base else { unreachable!() };
+            for (field, column) in columns.iter().enumerate() {
+                let ty = self.field_type(id, field);
+                let part = self.value(&format!("extractvalue {} {new}, {field}", self.value_type(target.ty)));
+                let at =
+                    self.value(&format!("getelementptr inbounds {}, ptr {column}, i64 {index}", self.memory_type(ty)));
+                // Struct values hold fields in their memory form already.
+                self.line(&format!(
+                    "store {} {part}, ptr {at}, align {}",
+                    self.memory_type(ty),
+                    align(self.module, ty)
+                ));
+            }
+            return;
+        }
+        let address = self.address(target);
+        let new = match op {
+            None => new,
+            Some(op) => {
+                let old = self.load(&address, target.ty);
+                self.binary(op, target.ty, &old, &new, flags, value.span)
+            }
+        };
+        self.store(&address, target.ty, &new);
+    }
+
+    /// `simd` has the reductions of a `simd for`.
+    fn counted_loop(
+        &mut self,
+        index: LocalId,
+        [start, stop]: &[String; 2],
+        body: &[TypedStmt],
+        simd: Option<&Vec<Reduction>>,
+    ) {
+        let ty = self.function.locals[index].ty;
+        let counter = self.stack_slot(index);
+        self.store(&counter, ty, start);
+
+        let [test, inside, next, end] =
+            ["for.cond", "for.body", "for.next", "for.end"].map(|name| self.new_label(name));
+        self.jump(&test);
+        self.start_block(test.clone());
+        if let Some(reductions) = simd {
+            let names: Vec<_> = reductions.iter().map(|r| self.function.locals[r.local].name).collect();
+            writeln!(self.out, "  ; simd for, reductions: [{}]", names.join(", ")).unwrap();
+        }
+        let at = self.load(&counter, ty);
+        let (less, no_wrap) = if ty == Ty::USIZE { ("ult", "nuw") } else { ("slt", "nsw") };
+        let more = self.value(&format!("icmp {less} {} {at}, {stop}", self.value_type(ty)));
+        self.branch(&more, &inside, &end);
+
+        self.start_block(inside);
+        self.jumps.push(Jump { next: next.clone(), end: end.clone(), depth: self.owned.len() });
+        self.in_simd = simd.is_some();
+        self.stmts(body);
+        self.in_simd = false;
+        self.jumps.pop();
+        self.jump(&next);
+
+        self.start_block(next);
+        let at = self.load(&counter, ty);
+        let after = self.value(&format!("add {no_wrap} {} {at}, 1", self.value_type(ty)));
+        self.store(&counter, ty, &after);
+        if simd.is_some() {
+            let id = self.output.next_loop;
+            self.output.next_loop += 1;
+            writeln!(self.output.loops, "!{id} = distinct !{{!{id}, !1}}").unwrap();
+            self.line(&format!("br label %{test}, !llvm.loop !{id}"));
+        } else {
+            self.jump(&test);
+        }
+        self.start_block(end);
+    }
+
+    /// Moves the loop into a function that runs one chunk of it, and has the thread pool call that for every chunk.
+    fn parallel_loop(
+        &mut self,
+        index: LocalId,
+        [start, stop]: &[String; 2],
+        body: &[TypedStmt],
+        simd: bool,
+        reductions: &[Reduction],
+        captures: &[LocalId],
+    ) {
+        let f = self.function;
+        let id = self.output.next_parallel;
+        self.output.next_parallel += 1;
+        let name = format!("@apx.{}.parallel.{id}", f.name);
+        let index_ty = f.locals[index].ty;
+        let index_type = self.value_type(index_ty);
+        // Each chunk has reduction variables of its own.
+        let captures: Vec<_> =
+            captures.iter().copied().filter(|id| reductions.iter().all(|r| r.local != *id)).collect();
+
+        let mut passed: Vec<_> = captures.iter().flat_map(|&id| self.pass(id)).collect();
+        passed.extend([(index_type.clone(), start.clone()), (index_type.clone(), stop.clone())]);
+        let results: Vec<_> = reductions.iter().map(|r| format!("%results.{id}.{}", r.local)).collect();
+        for (r, results) in reductions.iter().zip(&results) {
+            self.alloca(results, &format!("[64 x {}]", self.value_type(f.locals[r.local].ty)), 64);
+            passed.push(("ptr".into(), results.clone()));
+        }
+
+        // The borrow checker made sure that nothing the loop writes can also be reached through something else.
+        let mut chunk = Writer::new(self.module, f, self.output);
+        let mut params: Vec<_> = captures.iter().flat_map(|&id| chunk.param(id, " noalias")).collect();
+        params.extend(["start", "stop"].map(|end| format!("{index_type} %range.{end}")));
+        params.extend(results.iter().map(|results| format!("ptr noalias {results}")));
+        params.push("i64 %chunk".into());
+        for r in reductions {
+            let slot = chunk.stack_slot(r.local);
+            let ty = f.locals[r.local].ty;
+            let neutral = match (r.op, ty.is_float()) {
+                (BinaryOp::Mul, true) => "1.0",
+                (BinaryOp::Mul, false) => "1",
+                // Adding 0.0 would turn -0.0 into 0.0.
+                (_, true) => "-0.0",
+                (_, false) => "0",
+            };
+            chunk.store(&slot, ty, neutral);
+        }
+        let less = if index_ty == Ty::USIZE { "ult" } else { "slt" };
+        let any = chunk.value(&format!("icmp {less} {index_type} %range.start, %range.stop"));
+        let [first, last] = ["%range.start", "%range.stop"].map(|n| chunk.cast(n, index_ty, Ty::value(Base::I64)));
+        let distance = chunk.value(&format!("sub i64 {last}, {first}"));
+        let len = chunk.value(&format!("select i1 {any}, i64 {distance}, i64 0"));
+        let range = chunk.value(&format!("call {{ i64, i64 }} @apx.rt.chunk(i64 {len}, i64 %chunk)"));
+        let range = [0, 1].map(|end| {
+            let offset = chunk.value(&format!("extractvalue {{ i64, i64 }} {range}, {end}"));
+            let at = chunk.value(&format!("add i64 {first}, {offset}"));
+            chunk.cast(&at, Ty::value(Base::I64), index_ty)
+        });
+        chunk.counted_loop(index, &range, body, simd.then(|| reductions.to_vec()).as_ref());
+        for (r, results) in reductions.iter().zip(&results) {
+            let ty = f.locals[r.local].ty;
+            let Slot::Stack(slot) = chunk.slot(r.local) else { unreachable!("sema only allows numbers") };
+            let value = chunk.load(&slot, ty);
+            let at =
+                chunk.value(&format!("getelementptr inbounds {}, ptr {results}, i64 %chunk", chunk.value_type(ty)));
+            chunk.store(&at, ty, &value);
+        }
+        chunk.line("ret void");
+        // Kept as a function, because `noalias` says the most on its parameters.
+        chunk.finish(&format!(
+            "; parallel for in {}\ndefine internal void {name}({}) noinline",
+            f.name,
+            params.join(", ")
+        ));
+
+        // The thread pool only hands over a single pointer, so everything goes through a struct.
+        let types: Vec<_> = passed.iter().map(|(ty, _)| ty.as_str()).collect();
+        let context_type = format!("{{ {} }}", types.join(", "));
+        let context = format!("%context.{id}");
+        self.alloca(&context, &context_type, 8);
+        let mut entry = Writer::new(self.module, f, self.output);
+        let mut args = Vec::new();
+        for (i, (ty, _)) in passed.iter().enumerate() {
+            let at = entry.value(&format!("getelementptr inbounds {context_type}, ptr %context, i32 0, i32 {i}"));
+            args.push(format!("{ty} {}", entry.value(&format!("load {ty}, ptr {at}"))));
+        }
+        entry.line(&format!("call void {name}({}, i64 %chunk)", args.join(", ")));
+        entry.line("ret void");
+        entry.finish(&format!("define internal void {name}.entry(ptr %context, i64 %chunk)"));
+
+        for (i, (ty, value)) in passed.iter().enumerate() {
+            let at = self.value(&format!("getelementptr inbounds {context_type}, ptr {context}, i32 0, i32 {i}"));
+            self.line(&format!("store {ty} {value}, ptr {at}"));
+        }
+        self.line(&format!("call void @apx.rt.parallel(ptr {name}.entry, ptr {context})"));
+        self.combine(reductions, &results);
+    }
+
+    /// Adds up what the chunks of a parallel loop found, always in the same order.
+    fn combine(&mut self, reductions: &[Reduction], results: &[String]) {
+        if reductions.is_empty() {
+            return;
+        }
+        let (combine, end) = (self.new_label("combine.loop"), self.new_label("combine.end"));
+        let before = self.block.clone();
+        self.jump(&combine);
+        self.start_block(combine.clone());
+        let chunk = self.value(&format!("phi i64 [ 0, %{before} ], [ %{combine}.next, %{combine} ]"));
+        for (r, results) in reductions.iter().zip(results) {
+            let ty = self.function.locals[r.local].ty;
+            let Slot::Stack(slot) = self.slot(r.local) else { unreachable!("sema only allows numbers") };
+            let at = self.value(&format!("getelementptr inbounds {}, ptr {results}, i64 {chunk}", self.value_type(ty)));
+            let (total, part) = (self.load(&slot, ty), self.load(&at, ty));
+            let total = self.binary(r.op, ty, &total, &part, "", Span { start: 0, end: 0 });
+            self.store(&slot, ty, &total);
+        }
+        self.line(&format!("%{combine}.next = add i64 {chunk}, 1"));
+        let more = self.value(&format!("icmp ult i64 %{combine}.next, 64"));
+        self.branch(&more, &combine, &end);
+        self.start_block(end);
+    }
+
+    // ---- Memory ----
+
+    fn load(&mut self, address: &str, ty: Ty) -> String {
+        let value =
+            self.value(&format!("load {}, ptr {address}, align {}", self.memory_type(ty), align(self.module, ty)));
+        self.unpack(ty, value)
+    }
+
+    fn store(&mut self, address: &str, ty: Ty, value: &str) {
+        let value = self.pack(ty, value);
+        self.line(&format!("store {} {value}, ptr {address}, align {}", self.memory_type(ty), align(self.module, ty)));
+    }
+
+    fn pack(&mut self, ty: Ty, value: &str) -> String {
+        if ty == Ty::BOOL { self.value(&format!("zext i1 {value} to i8")) } else { value.into() }
+    }
+
+    fn unpack(&mut self, ty: Ty, value: String) -> String {
+        if ty == Ty::BOOL { self.value(&format!("trunc i8 {value} to i1")) } else { value }
+    }
+
+    /// Column pointers and length of a `soa` place.
+    fn columns(&self, place: &Place) -> (Vec<String>, String) {
+        match self.slot(place.root) {
+            Slot::Columns { columns, len } => (columns, len),
+            _ => unreachable!("a `soa` cannot be inside anything else"),
+        }
+    }
+
+    /// Column pointers and checked index for an element of a `soa`.
+    fn element(&mut self, place: &Place, index: &TypedExpr) -> (Vec<String>, String) {
+        let (columns, len) = self.columns(place);
+        let at = self.expr(index);
+        if !self.in_simd {
+            let ok = self.value(&format!("icmp ult i64 {at}, {len}"));
+            self.require(&ok, "index %llu is out of range for length %llu", [&at, &len], index.span);
+        }
+        (columns, at)
+    }
+
+    /// Address of anything but a whole `soa` or `soa` element.
+    fn address(&mut self, place: &Place) -> String {
+        if let Some(Step::Column { field, index }) = place.path.last() {
+            let (columns, at) = self.element(place, index);
+            let ty = self.memory_type(place.ty);
+            return self.value(&format!("getelementptr inbounds {ty}, ptr {}, i64 {at}", columns[*field]));
+        }
+        let (Slot::Stack(mut address) | Slot::Pointer(mut address)) = self.slot(place.root) else {
+            unreachable!("handled through its columns")
+        };
+        let mut base = self.function.locals[place.root].ty.base;
+        for step in &place.path {
+            if let (Step::Field(field), Base::Struct(id)) = (step, base) {
+                let ty = self.value_type(Ty::value(base));
+                address = self.value(&format!("getelementptr inbounds {ty}, ptr {address}, i32 0, i32 {field}"));
+                base = self.field_type(id, *field).base;
+            }
+        }
+        address
+    }
+
+    // ---- Expressions ----
+
+    fn expr(&mut self, e: &TypedExpr) -> String {
+        match &e.kind {
+            TypedExprKind::Int(n) => n.to_string(),
+            TypedExprKind::Float(n) => float(*n, e.ty),
+            TypedExprKind::Bool(b) => b.to_string(),
+            TypedExprKind::Load(place) => match (place.path.last(), place.ty.base) {
+                (Some(Step::Element(index)), Base::Struct(id)) => {
+                    let (columns, index) = self.element(place, index);
+                    let name = self.value_type(place.ty);
+                    let mut whole = "poison".to_string();
+                    for (field, column) in columns.iter().enumerate() {
+                        let ty = self.field_type(id, field);
+                        let (memory, align) = (self.memory_type(ty), align(self.module, ty));
+                        let at = self.value(&format!("getelementptr inbounds {memory}, ptr {column}, i64 {index}"));
+                        let part = self.value(&format!("load {memory}, ptr {at}, align {align}"));
+                        whole = self.value(&format!("insertvalue {name} {whole}, {memory} {part}, {field}"));
+                    }
+                    whole
+                }
+                _ => {
+                    let address = self.address(place);
+                    self.load(&address, place.ty)
+                }
+            },
+            TypedExprKind::Borrow(place) => self.address(place),
+            TypedExprKind::SoaLen(place) => self.columns(place).1,
+            TypedExprKind::Soa => unreachable!("only appears in a `let`"),
+            TypedExprKind::Unary(op, x) => {
+                let ty = self.value_type(x.ty);
+                let x_value = self.expr(x);
+                self.value(&match op {
+                    UnaryOp::Neg if x.ty.is_float() => format!("fneg {ty} {x_value}"),
+                    UnaryOp::Neg => format!("sub {ty} 0, {x_value}"),
+                    _ if x.ty == Ty::BOOL => format!("xor i1 {x_value}, true"),
+                    _ => format!("xor {ty} {x_value}, -1"),
+                })
+            }
+            TypedExprKind::Binary(op @ (BinaryOp::And | BinaryOp::Or), l, r) => {
+                let (rest, end) = (self.new_label("logic.rest"), self.new_label("logic.end"));
+                let left = self.expr(l);
+                let from_left = self.block.clone();
+                let known = *op == BinaryOp::Or;
+                let (yes, no) = if known { (&end, &rest) } else { (&rest, &end) };
+                self.branch(&left, yes, no);
+                self.start_block(rest);
+                let right = self.expr(r);
+                let from_right = self.block.clone();
+                self.jump(&end);
+                self.start_block(end);
+                self.value(&format!("phi i1 [ {known}, %{from_left} ], [ {right}, %{from_right} ]"))
+            }
+            TypedExprKind::Binary(op, l, r) => {
+                let (left, right) = (self.expr(l), self.expr(r));
+                self.binary(*op, l.ty, &left, &right, "", e.span)
+            }
+            TypedExprKind::Cast(x) => {
+                let value = self.expr(x);
+                self.cast(&value, x.ty, e.ty)
+            }
+            TypedExprKind::Call(id, args) => self.call(*id, args),
+            TypedExprKind::Math(function, args) => {
+                let ty = self.value_type(e.ty);
+                let mut args: Vec<_> = args.iter().map(|arg| format!("{ty} {}", self.expr(arg))).collect();
+                let name = intrinsic(*function, e.ty);
+                if name == "abs" {
+                    // The lowest number has no positive counterpart and stays as it is.
+                    args.push("i1 false".into());
+                }
+                let bits = match e.ty.base {
+                    Base::F32 => "f32",
+                    Base::F64 => "f64",
+                    _ => ty.as_str(),
+                };
+                self.value(&format!("call {ty} @llvm.{name}.{bits}({})", args.join(", ")))
+            }
+            TypedExprKind::Print(args) => {
+                let mut formats = Vec::new();
+                let mut operands = String::new();
+                for x in args {
+                    let value = self.expr(x);
+                    if x.ty == Ty::BOOL {
+                        let word = self.value(&format!("select i1 {value}, ptr @apx.rt.true, ptr @apx.rt.false"));
+                        operands += &format!(", ptr {word}");
+                        formats.push("%s");
+                        continue;
+                    }
+                    // C passes every number to `printf` as 64 bits. As many digits as the type can be trusted for.
+                    let (format, wide) = match x.ty.base {
+                        Base::F32 => ("%.7g", Base::F64),
+                        Base::F64 => ("%.15g", Base::F64),
+                        Base::Usize => ("%llu", Base::Usize),
+                        _ => ("%lld", Base::I64),
+                    };
+                    let value = self.cast(&value, x.ty, Ty::value(wide));
+                    operands += &format!(", {} {value}", self.value_type(Ty::value(wide)));
+                    formats.push(format);
+                }
+                // One call for the whole line, so lines from different threads do not mix.
+                let format = self.output.text(&(formats.join(" ") + "\n"));
+                self.line(&format!("call i32 (ptr, ...) @printf(ptr {format}{operands})"));
+                String::new()
+            }
+            TypedExprKind::Struct(fields) => {
+                let name = self.value_type(e.ty);
+                let mut whole = "poison".to_string();
+                for (field, value) in fields {
+                    let part = self.expr(value);
+                    let part = self.pack(value.ty, &part);
+                    let ty = self.memory_type(value.ty);
+                    whole = self.value(&format!("insertvalue {name} {whole}, {ty} {part}, {field}"));
+                }
+                whole
+            }
+            TypedExprKind::FieldOf(base, field) => {
+                let whole = self.expr(base);
+                let part = self.value(&format!("extractvalue {} {whole}, {field}", self.value_type(base.ty)));
+                self.unpack(e.ty, part)
+            }
+        }
+    }
+
+    fn call(&mut self, id: FunctionId, args: &[TypedExpr]) -> String {
+        let callee = &self.module.functions[id];
+        let mut operands = Vec::new();
+        for arg in args {
+            match (&arg.kind, arg.ty.base) {
+                (TypedExprKind::Borrow(place), Base::Soa { .. }) => {
+                    let (columns, len) = self.columns(place);
+                    operands.extend(columns.iter().map(|column| format!("ptr {column}")));
+                    operands.push(format!("i64 {len}"));
+                }
+                _ => {
+                    let value = self.expr(arg);
+                    operands.push(format!("{} {value}", self.value_type(arg.ty)));
+                }
+            }
+        }
+        // A loop only vectorizes once every call in it is inlined.
+        let inline = if self.in_simd || self.function.vectorizable { " alwaysinline" } else { "" };
+        let call =
+            format!("call {} @apx.{}({}){inline}", self.value_type(callee.ret), callee.name, operands.join(", "));
+        if callee.ret.base == Base::Nothing {
+            self.line(&call);
+            return String::new();
+        }
+        self.value(&call)
+    }
+
+    /// `ty` is the type of both operands. `flags` are fast-math flags, each followed by a space.
+    fn binary(&mut self, op: BinaryOp, ty: Ty, l: &str, r: &str, flags: &str, span: Span) -> String {
+        use BinaryOp::*;
+        let name = self.value_type(ty);
+        if ty.is_float() {
+            let instruction = match op {
+                Add => "fadd",
+                Sub => "fsub",
+                Mul => "fmul",
+                Div => "fdiv",
+                Rem => "frem",
+                Eq => "fcmp oeq",
+                Ne => "fcmp une",
+                Lt => "fcmp olt",
+                Le => "fcmp ole",
+                Gt => "fcmp ogt",
+                Ge => "fcmp oge",
+                _ => unreachable!("sema rejects this on floats"),
+            };
+            return self.value(&format!("{instruction} {flags}{name} {l}, {r}"));
+        }
+
+        let signed = ty != Ty::USIZE && ty != Ty::BOOL;
+        if matches!(op, Div | Rem) {
+            // Kept inside `simd for` too: x86 has no SIMD integer division, so the check costs no vectorization.
+            let ok = self.value(&format!("icmp ne {name} {r}, 0"));
+            self.require(&ok, "division by zero", ["0", "0"], span);
+            if signed {
+                let lowest = if ty.base == Base::I32 { i32::MIN as i64 } else { i64::MIN };
+                let a = self.value(&format!("icmp ne {name} {l}, {lowest}"));
+                let b = self.value(&format!("icmp ne {name} {r}, -1"));
+                let ok = self.value(&format!("or i1 {a}, {b}"));
+                self.require(&ok, "the result of this division does not fit", ["0", "0"], span);
+            }
+        }
+        let mut r = r.to_string();
+        if matches!(op, Shl | Shr) {
+            r = self.value(&format!("and {name} {r}, {}", if ty.base == Base::I32 { 31 } else { 63 }));
+        }
+        let instruction = match (op, signed) {
+            (Add, _) => "add",
+            (Sub, _) => "sub",
+            (Mul, _) => "mul",
+            (Div, true) => "sdiv",
+            (Div, false) => "udiv",
+            (Rem, true) => "srem",
+            (Rem, false) => "urem",
+            (Shl, _) => "shl",
+            (Shr, true) => "ashr",
+            (Shr, false) => "lshr",
+            (BitAnd, _) => "and",
+            (BitOr, _) => "or",
+            (BitXor, _) => "xor",
+            (Eq, _) => "icmp eq",
+            (Ne, _) => "icmp ne",
+            (Lt, true) => "icmp slt",
+            (Lt, false) => "icmp ult",
+            (Le, true) => "icmp sle",
+            (Le, false) => "icmp ule",
+            (Gt, true) => "icmp sgt",
+            (Gt, false) => "icmp ugt",
+            (Ge, true) => "icmp sge",
+            (Ge, false) => "icmp uge",
+            (And | Or, _) => unreachable!("written as branches"),
+        };
+        self.value(&format!("{instruction} {name} {l}, {r}"))
+    }
+
+    fn cast(&mut self, value: &str, from: Ty, to: Ty) -> String {
+        let (a, b) = (self.value_type(from), self.value_type(to));
+        let instruction = match (from.is_float(), to.is_float()) {
+            _ if a == b => return value.into(),
+            (true, true) => if b == "double" { "fpext" } else { "fptrunc" }.to_string(),
+            (true, false) => {
+                let kind = if to == Ty::USIZE { "ui" } else { "si" };
+                let bits = if a == "float" { "f32" } else { "f64" };
+                return self.value(&format!("call {b} @llvm.fpto{kind}.sat.{b}.{bits}({a} {value})"));
+            }
+            (false, true) => if from == Ty::USIZE { "uitofp" } else { "sitofp" }.to_string(),
+            (false, false) if from == Ty::BOOL => "zext".into(),
+            (false, false) => if b == "i64" { "sext" } else { "trunc" }.to_string(),
+        };
+        self.value(&format!("{instruction} {a} {value} to {b}"))
+    }
+}
+
+/// Text that LLVM reads back as exactly this value. It insists on a dot in decimals.
+fn float(n: f64, ty: Ty) -> String {
+    let n = if ty.base == Base::F32 { n as f32 as f64 } else { n };
+    if !n.is_finite() {
+        return format!("0x{:016X}", n.to_bits());
+    }
+    let text = format!("{n:?}");
+    if text.contains('.') { text } else { text.replace('e', ".0e") }
+}

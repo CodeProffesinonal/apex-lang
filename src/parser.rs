@@ -1,0 +1,794 @@
+use crate::ast::*;
+use crate::diagnostics::{Diagnostic, Span};
+use crate::lexer::{Token, TokenKind};
+
+type Result<T> = std::result::Result<T, Diagnostic>;
+
+/// `tokens` must end with `Eof`, as `lex` guarantees. Reports every syntax error it can find.
+pub fn parse<'src>(tokens: &[Token<'src>]) -> std::result::Result<Program<'src>, Vec<Diagnostic>> {
+    let mut parser =
+        Parser { tokens, pos: 0, struct_literals: true, value_block: false, braces: 0, errors: Vec::new() };
+    let mut program = Program { structs: Vec::new(), constants: Vec::new(), functions: Vec::new() };
+    while parser.peek().kind != TokenKind::Eof {
+        let start = parser.pos;
+        parser.braces = 0;
+        if let Err(e) = parser.item(&mut program) {
+            parser.errors.push(e);
+            // These words only appear at the top level, so the next one starts a new item.
+            while parser.pos == start || !(parser.at_item() || parser.peek().kind == TokenKind::Eof) {
+                parser.pos += 1;
+            }
+        }
+    }
+    if parser.errors.is_empty() { Ok(program) } else { Err(parser.errors) }
+}
+
+struct Parser<'tok, 'src> {
+    tokens: &'tok [Token<'src>],
+    pos: usize,
+    /// Off in `if`/`while`/`for` headers, where `name {` starts the body.
+    struct_literals: bool,
+    /// Directly inside a `comptime` block, which ends with a value.
+    value_block: bool,
+    /// How many `{` are open.
+    braces: usize,
+    errors: Vec<Diagnostic>,
+}
+
+impl<'src> Parser<'_, 'src> {
+    fn peek(&self) -> Token<'src> {
+        self.tokens[self.pos]
+    }
+
+    fn advance(&mut self) -> Token<'src> {
+        let token = self.peek();
+        match token.kind {
+            TokenKind::LBrace => self.braces += 1,
+            TokenKind::RBrace => self.braces = self.braces.saturating_sub(1),
+            _ => {}
+        }
+        if token.kind != TokenKind::Eof {
+            self.pos += 1;
+        }
+        token
+    }
+
+    fn eat(&mut self, kind: TokenKind) -> bool {
+        let found = self.peek().kind == kind;
+        if found {
+            self.advance();
+        }
+        found
+    }
+
+    fn expect(&mut self, kind: TokenKind, expected: &str) -> Result<Token<'src>> {
+        if self.peek().kind == kind { Ok(self.advance()) } else { self.unexpected(expected) }
+    }
+
+    /// Points just after the previous token, since the next one is often on another line.
+    fn semicolon(&mut self) -> Result<()> {
+        if self.eat(TokenKind::Semi) {
+            return Ok(());
+        }
+        let end = self.prev_end();
+        Err(Diagnostic { message: "expected `;`".into(), span: Span { start: end, end } })
+    }
+
+    fn unexpected<T>(&self, expected: &str) -> Result<T> {
+        let token = self.peek();
+        let found = match token.kind {
+            TokenKind::Eof => "end of file".into(),
+            _ => format!("`{}`", token.text),
+        };
+        Err(Diagnostic { message: format!("expected {expected}, found {found}"), span: token.span })
+    }
+
+    fn prev_end(&self) -> usize {
+        self.pos.checked_sub(1).map_or(0, |i| self.tokens[i].span.end)
+    }
+
+    fn span_from(&self, start: usize) -> Span {
+        Span { start, end: self.prev_end() }
+    }
+
+    /// Comma-separated items up to and including `close`. A trailing comma is fine.
+    fn list<T>(&mut self, close: TokenKind, expected: &str, item: impl Fn(&mut Self) -> Result<T>) -> Result<Vec<T>> {
+        let mut items = Vec::new();
+        while self.peek().kind != close {
+            items.push(item(self)?);
+            if !self.eat(TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(close, expected)?;
+        Ok(items)
+    }
+
+    fn name(&mut self) -> Result<Name<'src>> {
+        let token = self.expect(TokenKind::Ident, "a name")?;
+        Ok(Name { text: token.text, span: token.span })
+    }
+
+    // ---- Items ----
+
+    fn at_item(&self) -> bool {
+        match self.peek().kind {
+            TokenKind::Fn | TokenKind::Struct => true,
+            // `Eof` is always last, so there is a token after `comptime`.
+            TokenKind::Comptime => matches!(self.tokens[self.pos + 1].kind, TokenKind::Fn | TokenKind::Let),
+            _ => false,
+        }
+    }
+
+    fn item(&mut self, program: &mut Program<'src>) -> Result<()> {
+        match self.peek().kind {
+            TokenKind::Struct => program.structs.push(self.structure()?),
+            TokenKind::Comptime if self.tokens[self.pos + 1].kind == TokenKind::Let => {
+                program.constants.push(self.constant()?);
+            }
+            TokenKind::Fn | TokenKind::Comptime => program.functions.push(self.function()?),
+            _ => return self.unexpected("`fn`, `struct`, `comptime fn` or `comptime let`"),
+        }
+        Ok(())
+    }
+
+    fn constant(&mut self) -> Result<Constant<'src>> {
+        self.expect(TokenKind::Comptime, "`comptime`")?;
+        self.expect(TokenKind::Let, "`let`")?;
+        let name = self.name()?;
+        let ty = if self.eat(TokenKind::Colon) { Some(self.ty()?) } else { None };
+        self.expect(TokenKind::Eq, "`=` and a value")?;
+        let value = self.expr()?;
+        self.semicolon()?;
+        Ok(Constant { name, ty, value })
+    }
+
+    fn structure(&mut self) -> Result<Struct<'src>> {
+        self.expect(TokenKind::Struct, "`struct`")?;
+        let name = self.name()?;
+        self.expect(TokenKind::LBrace, "`{`")?;
+        let fields = self.list(TokenKind::RBrace, "`,` or `}`", Self::field)?;
+        Ok(Struct { name, fields })
+    }
+
+    fn function(&mut self) -> Result<Function<'src>> {
+        let comptime = self.eat(TokenKind::Comptime);
+        self.expect(TokenKind::Fn, "`fn`")?;
+        let name = self.name()?;
+        self.expect(TokenKind::LParen, "`(`")?;
+        let params = self.list(TokenKind::RParen, "`,` or `)`", Self::field)?;
+        let ret = if self.eat(TokenKind::Arrow) { Some(self.ty()?) } else { None };
+        let body = self.block()?;
+        Ok(Function { comptime, name, params, ret, body })
+    }
+
+    fn field(&mut self) -> Result<Field<'src>> {
+        let name = self.name()?;
+        self.expect(TokenKind::Colon, "`:` and a type")?;
+        Ok(Field { name, ty: self.ty()? })
+    }
+
+    fn ty(&mut self) -> Result<Type<'src>> {
+        let token = self.peek();
+        let simple = match token.kind {
+            TokenKind::I32 => TypeKind::I32,
+            TokenKind::I64 => TypeKind::I64,
+            TokenKind::Usize => TypeKind::Usize,
+            TokenKind::F32 => TypeKind::F32,
+            TokenKind::F64 => TypeKind::F64,
+            TokenKind::Bool => TypeKind::Bool,
+            TokenKind::Ident => TypeKind::Struct(token.text),
+            TokenKind::Soa => {
+                self.advance();
+                self.expect(TokenKind::LBracket, "`[`")?;
+                let element = Box::new(self.ty()?);
+                let len = if self.eat(TokenKind::Semi) { Some(Box::new(self.expr()?)) } else { None };
+                self.expect(TokenKind::RBracket, if len.is_some() { "`]`" } else { "`;` or `]`" })?;
+                return Ok(Type { kind: TypeKind::Soa { element, len }, span: self.span_from(token.span.start) });
+            }
+            TokenKind::Amp => {
+                self.advance();
+                let mutable = self.eat(TokenKind::Mut);
+                let target = Box::new(self.ty()?);
+                return Ok(Type { kind: TypeKind::Ref { mutable, target }, span: self.span_from(token.span.start) });
+            }
+            _ => return self.unexpected("a type"),
+        };
+        self.advance();
+        Ok(Type { kind: simple, span: token.span })
+    }
+
+    // ---- Statements ----
+
+    /// Statements with an error are reported and left out.
+    fn block(&mut self) -> Result<Block<'src>> {
+        self.block_with(false)
+    }
+
+    fn block_with(&mut self, value: bool) -> Result<Block<'src>> {
+        let outer = std::mem::replace(&mut self.value_block, value);
+        let block = self.stmts();
+        self.value_block = outer;
+        block
+    }
+
+    fn stmts(&mut self) -> Result<Block<'src>> {
+        self.expect(TokenKind::LBrace, "`{`")?;
+        let braces = self.braces;
+        let mut stmts = Vec::new();
+        while !self.eat(TokenKind::RBrace) {
+            if self.at_item() || self.peek().kind == TokenKind::Eof {
+                return self.unexpected("`}`");
+            }
+            match self.stmt() {
+                Ok(s) => stmts.push(s),
+                Err(e) => {
+                    self.errors.push(e);
+                    self.skip_stmt(braces);
+                }
+            }
+        }
+        Ok(stmts)
+    }
+
+    /// Moves to where the next statement probably starts, in the block that has `braces` open.
+    fn skip_stmt(&mut self, braces: usize) {
+        use TokenKind::*;
+        while !self.at_item() && self.peek().kind != Eof {
+            let starts =
+                matches!(self.peek().kind, Let | Return | If | While | For | Simd | Parallel | Break | Continue);
+            if self.braces <= braces && (starts || self.peek().kind == RBrace) {
+                return;
+            }
+            // A `}` can also end a struct literal in the middle of a statement.
+            let ends = match self.advance().kind {
+                Semi => true,
+                RBrace => !matches!(self.peek().kind, Semi | Comma | RParen),
+                _ => false,
+            };
+            if ends && self.braces <= braces {
+                return;
+            }
+        }
+    }
+
+    fn stmt(&mut self) -> Result<Stmt<'src>> {
+        let start = self.peek().span.start;
+        let kind = match self.peek().kind {
+            TokenKind::Let => self.let_stmt()?,
+            TokenKind::Return => {
+                self.advance();
+                let value = if self.peek().kind == TokenKind::Semi { None } else { Some(self.expr()?) };
+                self.semicolon()?;
+                StmtKind::Return(value)
+            }
+            TokenKind::If => self.if_stmt()?,
+            TokenKind::While => {
+                self.advance();
+                StmtKind::While { cond: self.header_expr()?, body: self.block()? }
+            }
+            TokenKind::For | TokenKind::Simd | TokenKind::Parallel => self.for_stmt()?,
+            TokenKind::Break => {
+                self.advance();
+                self.semicolon()?;
+                StmtKind::Break
+            }
+            TokenKind::Continue => {
+                self.advance();
+                self.semicolon()?;
+                StmtKind::Continue
+            }
+            _ => self.expr_stmt()?,
+        };
+        Ok(Stmt { kind, span: self.span_from(start) })
+    }
+
+    fn let_stmt(&mut self) -> Result<StmtKind<'src>> {
+        self.expect(TokenKind::Let, "`let`")?;
+        let mutable = self.eat(TokenKind::Mut);
+        let name = self.name()?;
+        let ty = if self.eat(TokenKind::Colon) { Some(self.ty()?) } else { None };
+        self.expect(TokenKind::Eq, "`=` and a starting value")?;
+        let value = self.expr()?;
+        self.semicolon()?;
+        Ok(StmtKind::Let { mutable, name, ty, value })
+    }
+
+    fn if_stmt(&mut self) -> Result<StmtKind<'src>> {
+        self.expect(TokenKind::If, "`if`")?;
+        let cond = self.header_expr()?;
+        let then = self.block()?;
+        let otherwise = if !self.eat(TokenKind::Else) {
+            Vec::new()
+        } else if self.peek().kind == TokenKind::If {
+            vec![self.stmt()?]
+        } else {
+            self.block()?
+        };
+        Ok(StmtKind::If { cond, then, otherwise })
+    }
+
+    fn for_stmt(&mut self) -> Result<StmtKind<'src>> {
+        let parallel = self.eat(TokenKind::Parallel);
+        let simd = self.eat(TokenKind::Simd);
+        self.expect(TokenKind::For, "`for`")?;
+        let var = self.name()?;
+        self.expect(TokenKind::In, "`in`")?;
+        let first = self.header_expr()?;
+        let iter =
+            if self.eat(TokenKind::DotDot) { Iter::Range(first, self.header_expr()?) } else { Iter::Elements(first) };
+        Ok(StmtKind::For { parallel, simd, var, iter, body: self.block()? })
+    }
+
+    fn expr_stmt(&mut self) -> Result<StmtKind<'src>> {
+        let target = self.expr()?;
+        let op = match self.peek().kind {
+            TokenKind::Eq => None,
+            TokenKind::PlusEq => Some(BinaryOp::Add),
+            TokenKind::MinusEq => Some(BinaryOp::Sub),
+            TokenKind::StarEq => Some(BinaryOp::Mul),
+            TokenKind::SlashEq => Some(BinaryOp::Div),
+            TokenKind::PercentEq => Some(BinaryOp::Rem),
+            TokenKind::RBrace if self.value_block => return Ok(StmtKind::Value(target)),
+            _ => {
+                self.semicolon()?;
+                return Ok(StmtKind::Expr(target));
+            }
+        };
+        self.advance();
+        let value = self.expr()?;
+        self.semicolon()?;
+        Ok(StmtKind::Assign { target, op, value })
+    }
+
+    // ---- Expressions, loosest binding first ----
+
+    fn expr(&mut self) -> Result<Expr<'src>> {
+        self.expr_with(true)
+    }
+
+    fn header_expr(&mut self) -> Result<Expr<'src>> {
+        self.expr_with(false)
+    }
+
+    fn expr_with(&mut self, struct_literals: bool) -> Result<Expr<'src>> {
+        let outer = std::mem::replace(&mut self.struct_literals, struct_literals);
+        let expr = self.binary(0);
+        self.struct_literals = outer;
+        expr
+    }
+
+    /// Pratt loop: takes every operator that binds at least as tightly as `min`.
+    fn binary(&mut self, min: u8) -> Result<Expr<'src>> {
+        let mut left = self.cast()?;
+        let mut prev = 0;
+        while let Some((op, power)) = binary_op(self.peek().kind) {
+            if power < min {
+                break;
+            }
+            let token = self.advance();
+            if power == COMPARISON && prev == COMPARISON {
+                return Err(Diagnostic {
+                    message: "comparisons cannot be chained; join them with `&&`".into(),
+                    span: token.span,
+                });
+            }
+            let right = self.binary(power + 1)?;
+            let span = Span { start: left.span.start, end: right.span.end };
+            left = Expr { kind: ExprKind::Binary(op, Box::new(left), Box::new(right)), span };
+            prev = power;
+        }
+        Ok(left)
+    }
+
+    fn cast(&mut self) -> Result<Expr<'src>> {
+        let mut expr = self.unary()?;
+        while self.eat(TokenKind::As) {
+            let ty = self.ty()?;
+            let span = self.span_from(expr.span.start);
+            expr = Expr { kind: ExprKind::Cast(Box::new(expr), ty), span };
+        }
+        Ok(expr)
+    }
+
+    fn unary(&mut self) -> Result<Expr<'src>> {
+        let token = self.peek();
+        let mut op = match token.kind {
+            TokenKind::Minus => UnaryOp::Neg,
+            TokenKind::Not => UnaryOp::Not,
+            TokenKind::Star => UnaryOp::Deref,
+            TokenKind::Amp => UnaryOp::Ref,
+            _ => return self.postfix(),
+        };
+        self.advance();
+        if op == UnaryOp::Ref && self.eat(TokenKind::Mut) {
+            op = UnaryOp::RefMut;
+        }
+        let operand = self.unary()?;
+        Ok(Expr { kind: ExprKind::Unary(op, Box::new(operand)), span: self.span_from(token.span.start) })
+    }
+
+    fn postfix(&mut self) -> Result<Expr<'src>> {
+        let start = self.peek().span.start;
+        let mut expr = self.primary()?;
+        loop {
+            let kind = if self.eat(TokenKind::Dot) {
+                ExprKind::Field(Box::new(expr), self.name()?)
+            } else if self.eat(TokenKind::LBracket) {
+                let index = self.expr()?;
+                self.expect(TokenKind::RBracket, "`]`")?;
+                ExprKind::Index(Box::new(expr), Box::new(index))
+            } else {
+                return Ok(expr);
+            };
+            expr = Expr { kind, span: self.span_from(start) };
+        }
+    }
+
+    fn primary(&mut self) -> Result<Expr<'src>> {
+        let token = self.peek();
+        let kind = match token.kind {
+            TokenKind::Int | TokenKind::Float => {
+                self.advance();
+                number(token)?
+            }
+            TokenKind::True | TokenKind::False => {
+                self.advance();
+                ExprKind::Bool(token.kind == TokenKind::True)
+            }
+            TokenKind::LParen => {
+                self.advance();
+                let inner = self.expr()?;
+                self.expect(TokenKind::RParen, "`)`")?;
+                inner.kind
+            }
+            TokenKind::Comptime => {
+                self.advance();
+                ExprKind::Comptime(self.block_with(true)?)
+            }
+            TokenKind::Soa => {
+                self.advance();
+                self.expect(TokenKind::LBracket, "`[`")?;
+                let element = self.ty()?;
+                self.expect(TokenKind::Semi, "`;` and a length")?;
+                let len = Box::new(self.expr()?);
+                self.expect(TokenKind::RBracket, "`]`")?;
+                ExprKind::Soa { element, len }
+            }
+            TokenKind::Ident => {
+                let name = self.name()?;
+                if self.eat(TokenKind::LParen) {
+                    ExprKind::Call(name, self.list(TokenKind::RParen, "`,` or `)`", Self::expr)?)
+                } else if self.struct_literals && self.eat(TokenKind::LBrace) {
+                    ExprKind::Struct(name, self.list(TokenKind::RBrace, "`,` or `}`", Self::field_value)?)
+                } else {
+                    ExprKind::Var(name.text)
+                }
+            }
+            _ => return self.unexpected("an expression"),
+        };
+        Ok(Expr { kind, span: self.span_from(token.span.start) })
+    }
+
+    fn field_value(&mut self) -> Result<(Name<'src>, Expr<'src>)> {
+        let name = self.name()?;
+        self.expect(TokenKind::Colon, "`:` and a value")?;
+        Ok((name, self.expr()?))
+    }
+}
+
+/// The lexer has checked the digits, so the only failure left is size.
+fn number<'src>(token: Token) -> Result<ExprKind<'src>> {
+    let digits = token.text.replace('_', "");
+    let value = if token.kind == TokenKind::Float {
+        digits.parse().ok().filter(|f: &f64| f.is_finite()).map(ExprKind::Float)
+    } else if let Some(hex) = digits.strip_prefix("0x") {
+        u64::from_str_radix(hex, 16).ok().map(ExprKind::Int)
+    } else if let Some(bin) = digits.strip_prefix("0b") {
+        u64::from_str_radix(bin, 2).ok().map(ExprKind::Int)
+    } else {
+        digits.parse().ok().map(ExprKind::Int)
+    };
+    value.ok_or_else(|| Diagnostic { message: "number is too large".into(), span: token.span })
+}
+
+const COMPARISON: u8 = 3;
+
+/// Operator and binding power, in Rust's order. Higher binds tighter.
+fn binary_op(kind: TokenKind) -> Option<(BinaryOp, u8)> {
+    Some(match kind {
+        TokenKind::OrOr => (BinaryOp::Or, 1),
+        TokenKind::AndAnd => (BinaryOp::And, 2),
+        TokenKind::EqEq => (BinaryOp::Eq, COMPARISON),
+        TokenKind::NotEq => (BinaryOp::Ne, COMPARISON),
+        TokenKind::Lt => (BinaryOp::Lt, COMPARISON),
+        TokenKind::LtEq => (BinaryOp::Le, COMPARISON),
+        TokenKind::Gt => (BinaryOp::Gt, COMPARISON),
+        TokenKind::GtEq => (BinaryOp::Ge, COMPARISON),
+        TokenKind::Pipe => (BinaryOp::BitOr, 4),
+        TokenKind::Caret => (BinaryOp::BitXor, 5),
+        TokenKind::Amp => (BinaryOp::BitAnd, 6),
+        TokenKind::Shl => (BinaryOp::Shl, 7),
+        TokenKind::Shr => (BinaryOp::Shr, 7),
+        TokenKind::Plus => (BinaryOp::Add, 8),
+        TokenKind::Minus => (BinaryOp::Sub, 8),
+        TokenKind::Star => (BinaryOp::Mul, 9),
+        TokenKind::Slash => (BinaryOp::Div, 9),
+        TokenKind::Percent => (BinaryOp::Rem, 9),
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lexer::lex;
+
+    fn program(src: &str) -> Program<'_> {
+        parse(&lex(src).unwrap()).unwrap_or_else(|e| panic!("{}", e[0].render("test", src)))
+    }
+
+    /// Statements of `fn f() { src }`, passed to `check`.
+    fn with_stmts(src: &str, check: impl Fn(&[Stmt])) {
+        check(&program(&format!("fn f() {{ {src} }}")).functions[0].body);
+    }
+
+    /// Fully parenthesised form, so tests can see how operators were grouped.
+    fn show(e: &Expr) -> String {
+        match &e.kind {
+            ExprKind::Int(n) => n.to_string(),
+            ExprKind::Float(n) => format!("{n:?}"),
+            ExprKind::Bool(b) => b.to_string(),
+            ExprKind::Var(name) => name.to_string(),
+            ExprKind::Unary(op, x) => format!("({op:?} {})", show(x)),
+            ExprKind::Binary(op, l, r) => format!("({} {op:?} {})", show(l), show(r)),
+            ExprKind::Cast(x, ty) => format!("({} as {:?})", show(x), ty.kind),
+            ExprKind::Field(x, name) => format!("{}.{}", show(x), name.text),
+            ExprKind::Index(x, i) => format!("{}[{}]", show(x), show(i)),
+            ExprKind::Call(f, args) => format!("{}({})", f.text, args.iter().map(show).collect::<Vec<_>>().join(", ")),
+            ExprKind::Struct(name, fields) => {
+                let fields: Vec<_> = fields.iter().map(|(n, v)| format!("{}: {}", n.text, show(v))).collect();
+                format!("{} {{ {} }}", name.text, fields.join(", "))
+            }
+            ExprKind::Comptime(_) => "comptime".into(),
+            ExprKind::Soa { element, len } => format!("soa[{:?}; {}]", element.kind, show(len)),
+        }
+    }
+
+    fn expr(src: &str) -> String {
+        let src = format!("fn f() {{ return {src}; }}");
+        match &program(&src).functions[0].body[0].kind {
+            StmtKind::Return(Some(e)) => show(e),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Each error message and the source text it points at.
+    fn all_errors(src: &str) -> Vec<(String, &str)> {
+        let errors = parse(&lex(src).unwrap()).unwrap_err();
+        errors.into_iter().map(|e| (e.message, &src[e.span.start..e.span.end])).collect()
+    }
+
+    /// The only error.
+    #[track_caller]
+    fn error(src: &str) -> (String, &str) {
+        let errors = all_errors(src);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        errors.into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn sample_program() {
+        let p = program(include_str!("../examples/particles.apx"));
+        let fields: Vec<_> = p.structs[0].fields.iter().map(|f| f.name.text).collect();
+        assert_eq!((p.structs[0].name.text, fields), ("Particle", vec!["x", "y", "vx", "vy"]));
+
+        let [update, main] = &p.functions[..] else { panic!() };
+        assert_eq!((update.name.text, main.name.text), ("update_particles", "main"));
+        let TypeKind::Ref { mutable: true, target } = &update.params[0].ty.kind else { panic!() };
+        let TypeKind::Soa { element, len: None } = &target.kind else { panic!() };
+        assert!(matches!(element.kind, TypeKind::Struct("Particle")));
+        assert!(matches!(update.ret.as_ref().unwrap().kind, TypeKind::F32));
+
+        let StmtKind::For { parallel: false, simd: true, var, iter: Iter::Elements(items), body } =
+            &update.body[1].kind
+        else {
+            panic!()
+        };
+        assert_eq!((var.text, show(items).as_str(), body.len()), ("p", "particles", 3));
+        let StmtKind::Assign { target, op: Some(BinaryOp::Add), value } = &body[2].kind else { panic!() };
+        assert_eq!(show(target), "total_energy");
+        assert_eq!(show(value), "(((p.vx Mul p.vx) Add (p.vy Mul p.vy)) Mul 0.5)");
+
+        let StmtKind::Let { mutable: true, ty: None, value, .. } = &main.body[0].kind else { panic!() };
+        assert_eq!(show(value), "soa[Struct(\"Particle\"); 100000]");
+        let StmtKind::Let { mutable: false, value, .. } = &main.body[1].kind else { panic!() };
+        assert_eq!(show(value), "update_particles((RefMut swarm), 0.016)");
+    }
+
+    #[test]
+    fn operator_grouping() {
+        assert_eq!(expr("a + b * c - d"), "((a Add (b Mul c)) Sub d)");
+        assert_eq!(expr("a - b - c"), "((a Sub b) Sub c)");
+        assert_eq!(expr("(a + b) * c"), "((a Add b) Mul c)");
+        assert_eq!(expr("a < b && c == d || !e"), "(((a Lt b) And (c Eq d)) Or (Not e))");
+        assert_eq!(expr("a | b ^ c & d << 1 + 2"), "(a BitOr (b BitXor (c BitAnd (d Shl (1 Add 2)))))");
+        assert_eq!(expr("-a.b[i + 1].c * 2"), "((Neg a.b[(i Add 1)].c) Mul 2)");
+        assert_eq!(expr("-1 as f32 * *p"), "(((Neg 1) as F32) Mul (Deref p))");
+        assert_eq!(expr("(a < b) == c"), "((a Lt b) Eq c)");
+    }
+
+    #[test]
+    fn literals_and_calls() {
+        assert_eq!(expr("f(1_000, 0xFF, 0b101, 1_0.5e1, true,)"), "f(1000, 255, 5, 105.0, true)");
+        assert_eq!(expr("0xFFFF_FFFF_FFFF_FFFF"), u64::MAX.to_string());
+        assert_eq!(expr("P { x: 1.0, y: g() }"), "P { x: 1.0, y: g() }");
+    }
+
+    #[test]
+    fn statements() {
+        with_stmts("simd for i in 0..n * 2 { } for p in ps { }", |s| {
+            let StmtKind::For { simd: true, iter: Iter::Range(a, b), .. } = &s[0].kind else { panic!() };
+            assert_eq!((show(a), show(b)), ("0".into(), "(n Mul 2)".into()));
+            assert!(matches!(s[1].kind, StmtKind::For { simd: false, iter: Iter::Elements(_), .. }));
+        });
+        with_stmts("if a { } else if b { x = 1; } else { g(); return; }", |s| {
+            let StmtKind::If { then, otherwise, .. } = &s[0].kind else { panic!() };
+            assert!(then.is_empty());
+            let StmtKind::If { then, otherwise, .. } = &otherwise[0].kind else { panic!() };
+            assert!(matches!(then[0].kind, StmtKind::Assign { op: None, .. }));
+            assert!(matches!(
+                otherwise[..],
+                [Stmt { kind: StmtKind::Expr(_), .. }, Stmt { kind: StmtKind::Return(None), .. }]
+            ));
+        });
+        with_stmts("break; continue;", |s| {
+            assert!(matches!(s, [Stmt { kind: StmtKind::Break, .. }, Stmt { kind: StmtKind::Continue, .. }]));
+        });
+        assert!(program("comptime fn f() {}").functions[0].comptime);
+    }
+
+    #[test]
+    fn types() {
+        let p = program(
+            "fn f(a: i32, b: i64, c: usize, d: f32, e: f64, g: bool, h: P, i: &soa[P], j: &mut soa[f32; 2 * N]) {}",
+        );
+        let types: Vec<_> = p.functions[0].params.iter().map(|f| &f.ty.kind).collect();
+        use TypeKind::*;
+        assert!(matches!(types[..7], [I32, I64, Usize, F32, F64, Bool, Struct("P")]));
+        let Ref { mutable: false, target } = types[7] else { panic!() };
+        assert!(matches!(target.kind, Soa { len: None, .. }));
+        let Ref { mutable: true, target } = types[8] else { panic!() };
+        let Soa { element, len: Some(len) } = &target.kind else { panic!() };
+        assert!(matches!(element.kind, F32));
+        assert_eq!(show(len), "(2 Mul N)");
+        assert_eq!(expr("n as usize + 1"), "((n as Usize) Add 1)");
+    }
+
+    #[test]
+    fn broken_programs_give_errors_not_panics() {
+        let src = include_str!("../examples/particles.apx");
+        for t in lex(src).unwrap() {
+            let (before, token, after) = (&src[..t.span.start], t.text, &src[t.span.end..]);
+            let cut_off = before.to_string();
+            let missing = format!("{before}{after}");
+            let doubled = format!("{before}{token} {token}{after}");
+            let replaced = [";", "}", "(", "soa", "&", "1"].map(|new| format!("{before} {new} {after}"));
+            for broken in [cut_off, missing, doubled].iter().chain(&replaced) {
+                let parsed = parse(&lex(broken).unwrap());
+                if let Err(errors) = parsed.and_then(|program| crate::sema::check(&program).map(|_| ())) {
+                    errors.iter().for_each(|e| drop(e.render("test", broken)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn struct_literals_in_headers_need_parentheses() {
+        with_stmts("while ready { }", |s| assert!(matches!(s[0].kind, StmtKind::While { .. })));
+        with_stmts("if same(P { x: 1 }) { } if (P { x: 1 }).x == 1 { }", |s| assert_eq!(s.len(), 2));
+    }
+
+    #[test]
+    fn spans_cover_the_whole_expression() {
+        let src = "fn f() { return (a + b).c * -d as f32; }";
+        let p = program(src);
+        let StmtKind::Return(Some(e)) = &p.functions[0].body[0].kind else { panic!() };
+        assert_eq!(&src[e.span.start..e.span.end], "(a + b).c * -d as f32");
+        let ExprKind::Binary(_, left, _) = &e.kind else { panic!() };
+        assert_eq!(&src[left.span.start..left.span.end], "(a + b).c");
+    }
+
+    #[test]
+    fn errors() {
+        assert_eq!(error("fn f( { }"), ("expected a name, found `{`".into(), "{"));
+        assert_eq!(error("fn f() { let in = 1; }"), ("expected a name, found `in`".into(), "in"));
+        assert_eq!(error("fn f() { x = ; }"), ("expected an expression, found `;`".into(), ";"));
+        assert_eq!(error("fn f() { simd while a { } }").0, "expected `for`, found `while`");
+        assert_eq!(error("fn f(a: soa[P) { }"), ("expected `;` or `]`, found `)`".into(), ")"));
+        assert_eq!(error("fn f(a: soa[P; 4) { }").0, "expected `]`, found `)`");
+        assert_eq!(error("fn f() { soa[P]; }").0, "expected `;` and a length, found `]`");
+        assert_eq!(error("fn f(a: &mut) { }").0, "expected a type, found `)`");
+        assert_eq!(error("struct P { x f32 }").0, "expected `:` and a type, found `f32`");
+        assert_eq!(error("fn f() {").0, "expected `}`, found end of file");
+        assert_eq!(error("let x = 1;").0, "expected `fn`, `struct`, `comptime fn` or `comptime let`, found `let`");
+        assert_eq!(error("fn f() { a < b < c; }"), ("comparisons cannot be chained; join them with `&&`".into(), "<"));
+        assert_eq!(error("fn f() { 18446744073709551616; }"), ("number is too large".into(), "18446744073709551616"));
+        assert_eq!(error("fn f() { 1e999; }").0, "number is too large");
+    }
+
+    #[test]
+    fn reports_every_independent_error() {
+        let src = "fn f( { } struct P { x f32 }
+            fn g() {
+                let a = ;
+                let b = 1
+                let c = 2;
+                b + ;
+                if a > { b = 1; }
+                while a { c = = 1; let d = ); }
+                c = 3;
+            }
+            7 comptime let N = ; fn h() { return }";
+        let found: Vec<_> = all_errors(src).into_iter().map(|(message, _)| message).collect();
+        assert_eq!(
+            found,
+            [
+                "expected a name, found `{`",
+                "expected `:` and a type, found `f32`",
+                "expected an expression, found `;`",
+                "expected `;`",
+                "expected an expression, found `;`",
+                "expected an expression, found `{`",
+                "expected an expression, found `=`",
+                "expected an expression, found `)`",
+                "expected `fn`, `struct`, `comptime fn` or `comptime let`, found `7`",
+                "expected an expression, found `;`",
+                "expected an expression, found `}`",
+            ]
+        );
+        // A missing brace does not hide the next function.
+        assert_eq!(all_errors("fn f() { if a { } fn g() { x = ; }").len(), 2);
+        // Neither does a mistake in the middle of braces that belong to an expression.
+        for broken in ["let p = P { x: , y: 1 };", "g(P { x 1 }, 2);", "let = P { x: 1 };", "x = comptime { 1 + };"] {
+            assert_eq!(
+                all_errors(&format!("fn f() {{ {broken} let a = 1; b = ; }} fn g() {{ }}")).len(),
+                2,
+                "{broken}"
+            );
+        }
+    }
+
+    #[test]
+    fn constants_and_parallel_loops() {
+        let p = program("comptime let N = 4; comptime let T: soa[P; N] = f(); comptime fn f() { }");
+        assert_eq!((p.constants[0].name.text, show(&p.constants[0].value)), ("N", "4".into()));
+        assert!(p.constants[1].ty.is_some() && p.functions[0].comptime);
+        with_stmts("parallel for i in 0..n { } parallel simd for p in ps { }", |s| {
+            assert!(matches!(s[0].kind, StmtKind::For { parallel: true, simd: false, .. }));
+            assert!(matches!(s[1].kind, StmtKind::For { parallel: true, simd: true, .. }));
+        });
+    }
+
+    #[test]
+    fn comptime_blocks() {
+        with_stmts("let x = 1 + comptime { let a = 2; if a > 1 { f(); } a * 3 };", |s| {
+            let StmtKind::Let { value: Expr { kind: ExprKind::Binary(_, _, block), .. }, .. } = &s[0].kind else {
+                panic!()
+            };
+            let ExprKind::Comptime(stmts) = &block.kind else { panic!() };
+            assert!(matches!(&stmts[..], [_, _, Stmt { kind: StmtKind::Value(v), .. }] if show(v) == "(a Mul 3)"));
+        });
+        // Only the block itself has a value, not the blocks inside it.
+        assert_eq!(error("fn f() { let x = comptime { if a { 1 } 2 }; }"), ("expected `;`".into(), ""));
+        assert_eq!(all_errors("fn f() { let = comptime { 1 }; let b = ; } fn g() { let = 1; }").len(), 3);
+    }
+
+    #[test]
+    fn missing_semicolon_points_at_the_line_it_belongs_to() {
+        let src = "fn f() {\n    let a = 1\n    let b = 2;\n}";
+        let errors = parse(&lex(src).unwrap()).unwrap_err();
+        let [e] = &errors[..] else { panic!("{errors:?}") };
+        assert_eq!((e.message.as_str(), e.span.start), ("expected `;`", src.find("\n    let b").unwrap()));
+    }
+}

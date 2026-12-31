@@ -1,0 +1,26 @@
+struct Particle {
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+}
+
+// First-class Struct-of-Arrays (SoA) collection & strict non-aliasing mutable borrows
+fn update_particles(particles: &mut soa[Particle], dt: f32) -> f32 {
+    let mut total_energy: f32 = 0.0;
+
+    // Explicit SIMD vectorizable loop over contiguous SoA columns
+    simd for p in particles {
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        total_energy += (p.vx * p.vx + p.vy * p.vy) * 0.5;
+    }
+
+    return total_energy;
+}
+
+fn main() -> i32 {
+    let mut swarm = soa[Particle; 100000];
+    let energy = update_particles(&mut swarm, 0.016);
+    return 0;
+}

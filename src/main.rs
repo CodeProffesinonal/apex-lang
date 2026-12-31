@@ -1,0 +1,131 @@
+mod ast;
+mod bench;
+mod codegen;
+mod comptime;
+mod diagnostics;
+mod ir;
+mod lexer;
+mod parser;
+mod sema;
+
+use std::io::{Error, ErrorKind, Result, Write};
+use std::process::{Command, ExitCode, Stdio};
+
+use diagnostics::{Diagnostic, Span};
+
+/// The compiler recurses once per nesting level, and Windows gives the main thread only 1 MB of stack.
+// shortcut: absurdly deep nesting still overflows, add a depth limit in the parser if untrusted code is ever compiled.
+fn main() -> ExitCode {
+    let compiler = std::thread::Builder::new().stack_size(256 << 20).spawn(run).expect("cannot start compiler thread");
+    compiler.join().unwrap_or(ExitCode::FAILURE)
+}
+
+fn run() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (command, path, out) = match args[..] {
+        ["bench"] => return finish(bench::run()),
+        [command @ ("tokens" | "parse" | "check" | "emit-llvm" | "emit-asm" | "run"), path] => (command, path, None),
+        [command @ ("emit-llvm" | "emit-asm" | "build"), path, "-o", out] => (command, path, Some(out)),
+        _ => {
+            eprintln!("usage: apex <tokens|parse|check|emit-llvm|emit-asm|run> <file.apx>");
+            eprintln!("       apex <emit-llvm|emit-asm|build> <file.apx> -o <out>");
+            eprintln!("       apex bench");
+            return ExitCode::FAILURE;
+        }
+    };
+    let file = match std::fs::read_to_string(path) {
+        Ok(file) => file,
+        Err(e) => {
+            eprintln!("error: cannot read {path}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // Windows editors and PowerShell often add a byte-order mark.
+    let src = file.strip_prefix('\u{feff}').unwrap_or(&file);
+
+    let llvm = match compile(command, path, src) {
+        Ok(Some(llvm)) => llvm,
+        Ok(None) => return ExitCode::SUCCESS,
+        Err(errors) => {
+            for e in errors {
+                eprintln!("{}\n", e.render(path, src));
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+    finish(match (command, out) {
+        ("run", _) => run_native(&llvm),
+        ("build", Some(out)) => build_native(&llvm, out),
+        // `-` is standard output.
+        ("emit-asm", out) => clang("clang", "ir", &llvm, out.unwrap_or("-"), true),
+        (_, Some(out)) => std::fs::write(out, llvm),
+        _ => std::io::stdout().write_all(llvm.as_bytes()),
+    })
+}
+
+fn finish(result: Result<()>) -> ExitCode {
+    let Err(e) = result else { return ExitCode::SUCCESS };
+    eprintln!("error: {e}");
+    ExitCode::FAILURE
+}
+
+/// Returns LLVM IR, or nothing when `command` stops at an earlier stage.
+fn compile(command: &str, path: &str, src: &str) -> std::result::Result<Option<String>, Vec<Diagnostic>> {
+    let tokens = lexer::lex(src)?;
+    if command == "tokens" {
+        for t in tokens {
+            println!("{:?}\t{:?}\t{}", t.span, t.kind, t.text);
+        }
+        return Ok(None);
+    }
+    let program = parser::parse(&tokens)?;
+    if command == "parse" {
+        println!("{program:#?}");
+        return Ok(None);
+    }
+    let module = sema::check(&program)?;
+    if command == "check" {
+        println!("{path}: ok");
+        return Ok(None);
+    }
+    if !command.starts_with("emit-") && module.functions.iter().all(|f| f.name != "main") {
+        let message = "this program has no `main` function, so it cannot be built".into();
+        return Err(vec![Diagnostic { message, span: Span { start: 0, end: 0 } }]);
+    }
+    Ok(Some(codegen::generate(&module, path, src)))
+}
+
+fn build_native(llvm: &str, out: &str) -> Result<()> {
+    clang("clang", "ir", llvm, out, out.ends_with(".s"))
+}
+
+/// Compiles `source` for this CPU, to a program or to assembly.
+fn clang(program: &str, language: &str, source: &str, out: &str, assembly: bool) -> Result<()> {
+    let kind = if assembly { &["-S"][..] } else { &[] };
+    // LLVM's Windows installer does not add itself to PATH.
+    for path in [program.to_string(), format!(r"C:\Program Files\LLVM\bin\{program}.exe")] {
+        let mut command = Command::new(path);
+        command.args(["-O3", "-march=native", "-Wno-override-module", "-x", language, "-", "-o", out]).args(kind);
+        let mut child = match command.stdin(Stdio::piped()).spawn() {
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            child => child?,
+        };
+        // Closes the pipe when done. If clang quits early, its own message says more than a broken pipe would.
+        let written = child.stdin.take().expect("stdin is piped").write_all(source.as_bytes());
+        if !child.wait()?.success() {
+            return Err(Error::other(format!("{program} could not compile the generated code")));
+        }
+        return written;
+    }
+    Err(Error::other("cannot find clang; install it with `winget install LLVM.LLVM`"))
+}
+
+/// Builds to a temporary file, runs it and exits with its exit code.
+fn run_native(llvm: &str) -> Result<()> {
+    let exe = std::env::temp_dir().join(format!("apex-{}.exe", std::process::id()));
+    build_native(llvm, &exe.to_string_lossy())?;
+    let status = Command::new(&exe).status();
+    std::fs::remove_file(&exe)?;
+    std::process::exit(status?.code().unwrap_or(1));
+}
