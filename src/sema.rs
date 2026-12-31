@@ -73,6 +73,13 @@ pub fn check<'src>(program: &Program<'src>) -> std::result::Result<TypedModule<'
             globals.report(err::<()>(span, format!("`{name}` cannot run inside a `simd for`: {why}")));
         }
     }
+    let mut in_simd = vec![false; bodies.len()];
+    let mut called: Vec<_> = bodies.iter().flat_map(|body| &body.facts.simd_calls).map(|&(callee, _)| callee).collect();
+    while let Some(id) = called.pop() {
+        if !std::mem::replace(&mut in_simd[id], true) {
+            called.extend(&bodies[id].facts.calls);
+        }
+    }
     let uses_str = settle(bodies.len(), |id, uses| {
         let facts = &bodies[id].facts;
         facts.uses_str || facts.calls.iter().any(|&callee| uses[callee])
@@ -87,9 +94,9 @@ pub fn check<'src>(program: &Program<'src>) -> std::result::Result<TypedModule<'
 
     let structs = globals.structs;
     drop((globals.bodies, globals.constants));
-    let functions = bodies.into_iter().zip(vectorizable).map(|(body, vectorizable)| {
+    let functions = bodies.into_iter().zip(in_simd).map(|(body, in_simd)| {
         let function = Rc::into_inner(body).and_then(|body| Rc::into_inner(body.function));
-        TypedFunction { vectorizable, ..function.expect("nothing else keeps it once checking is done") }
+        TypedFunction { in_simd, ..function.expect("nothing else keeps it once checking is done") }
     });
     Ok(TypedModule { structs, constants, functions: functions.collect() })
 }
@@ -274,7 +281,7 @@ impl<'src> Globals<'_, 'src> {
 
     fn run(&self, locals: Vec<Local<'src>>, body: Vec<TypedStmt>, ret: Ty, what: &str) -> Result<Value> {
         let params = Vec::new();
-        let function = TypedFunction { name: "", comptime: true, params, ret, locals, body, vectorizable: false };
+        let function = TypedFunction { name: "", comptime: true, params, ret, locals, body, in_simd: false };
         comptime::run(self, function).map_err(|e| {
             e.map(|e| Diagnostic { message: format!("cannot compute {what} at compile time: {}", e.message), ..e })
         })
@@ -657,7 +664,7 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
             ret: signature.ret,
             locals: self.locals,
             body,
-            vectorizable: false,
+            in_simd: false,
         };
         Ok((function, self.facts))
     }
@@ -1609,7 +1616,7 @@ mod tests {
                 update.params,
                 [Param { noalias: true, readonly: false }, Param { noalias: false, readonly: false }]
             );
-            assert!(!update.vectorizable);
+            assert!(!update.in_simd);
 
             let TypedStmt::For { index, end, body, simd: true, reductions, .. } = &update.body[1] else { panic!() };
             assert!(matches!(&end.kind, TypedExprKind::SoaLen(soa) if soa.root == 0));

@@ -120,8 +120,8 @@ pub struct TypedFunction<'src> {
     pub ret: Ty,
     pub locals: Vec<Local<'src>>,
     pub body: Vec<TypedStmt>,
-    /// Safe to call from a `simd for`, once inlined.
-    pub vectorizable: bool,
+    /// A `simd for` calls this, directly or through other functions.
+    pub in_simd: bool,
 }
 
 /// Pointer attributes the borrow checker has proven for every caller.

@@ -179,6 +179,17 @@ Runs several passes at once in vector registers. In return:
 
 Floats are rounded after every operation. For a fused multiply-add, which is faster and more precise, write `fma`.
 
+`sin`, `cos`, `exp`, `ln` and `pow` handle several numbers at once here too, where an ordinary loop calls the C library
+for each one. Results can differ from the C library's in the last digit. Nanoseconds for each number, on one core of the
+PC in the benchmark, with Windows (Linux has a faster C library, so the gain is smaller there):
+
+| | `sin` | `cos` | `exp` | `ln` | `pow` |
+|---|---:|---:|---:|---:|---:|
+| `f32`, C library | 3.5 | 3.6 | 1.9 | 2.1 | 4.7 |
+| `f32`, `simd for` | 1.0 | 1.1 | 0.7 | 1.0 | 2.8 |
+| `f64`, C library | 4.5 | 4.8 | 2.8 | 2.8 | 6.7 |
+| `f64`, `simd for` | 1.6 | 1.6 | 1.0 | 1.4 | 4.6 |
+
 When every element goes through many rounds, put the rounds inside:
 
 ```rust
@@ -288,8 +299,8 @@ fn main() {
   `soa`s for each pass. A function that calls itself more than several hundred levels deep crashes the card's part of
   the program, so that loop and all later ones run on the CPU.
 - If the card fails while it has the only copy of some data, the program stops with a message.
-- Every pass gives exactly the same result as on the CPU, down to the last bit, except that `sin`, `cos`, `exp`, `ln`
-  and `pow` can differ in the last digit. So can sums of floats, because they are added up in another order.
+- Every pass gives exactly the same result as on the CPU, down to the last bit. Only without `simd`, `sin`, `cos`,
+  `exp`, `ln` and `pow` can differ in the last digit. So can sums of floats, because they are added up in another order.
 - On the card, indexes are always checked, and a mistake ends the program with the usual message. When a `gpu simd for`
   runs on the CPU instead, they are not, as in every `simd for`.
 - Long loops are handed to the card in parts, because Windows resets a card that is busy for about two seconds. A single
@@ -370,7 +381,8 @@ Syntax errors are reported first. Types and borrows are only checked once there 
   and `bool`s.
 - A `str` can be printed and passed around, but not joined, compared or read from a file or the keyboard.
 - `parallel for` can only write at the loop's own index, so filling a matrix row by row is not possible yet.
-- `sin`, `cos`, `exp`, `ln` and `pow` have no vector version, so they slow a `simd for` down.
+- `%` on floats has no vector version, so it slows a `simd for` down. On processors without FMA, which are mostly from
+  before 2013, that also goes for `sin`, `cos`, `exp`, `ln` and `pow`.
 - Compile-time code stops after 50 million steps.
 
 ## How it works

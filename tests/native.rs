@@ -129,6 +129,29 @@ fn simd_loops_become_vector_instructions() {
 }
 
 #[test]
+fn math_in_simd_loops_becomes_vector_instructions() {
+    let out = temp("asm_math.s");
+    let src = "struct P { x: f32, y: f64 }
+        fn wave(x: f32) -> f32 { if x > 1.0 { return sin(x) * exp(-x); } return pow(x, 0.3) + ln(x) + cos(x); }
+        fn inner(x: f32) -> f32 { return wave(x) * 2.0; }
+        fn plain(x: f32) -> f32 { return sin(x); }
+        fn short(ps: &mut soa[P]) { simd for p in ps { p.x = inner(p.x); } }
+        fn long(ps: &mut soa[P]) { simd for p in ps { p.y = sin(p.y) + cos(p.y) + exp(p.y) + ln(p.y) + pow(p.y, 0.3); } }";
+    let output = apex("asm_math", "emit-asm", src, &["-o", out.to_str().unwrap()]);
+    assert!(output.status.success() && stderr(&output).is_empty(), "{}", stderr(&output));
+    let assembly = std::fs::read_to_string(out).unwrap();
+    for name in ["short", "long"] {
+        let f = function(&assembly, &format!("\napx.{name}:"), "-- End function");
+        assert!(f.lines().any(|l| l.contains("vfmadd") && l.contains("pd") && l.contains("%ymm")), "{f}");
+        // Only for angles above 2^40.
+        assert!(f.lines().filter(|l| l.contains("\tcall")).all(|l| l.contains("apx.rt.far")), "{f}");
+    }
+    // One number at a time is the C library's job.
+    let plain = function(&assembly, "\napx.plain:", "-- End function");
+    assert!(plain.contains("sinf") && !plain.contains("vfmadd"), "{plain}");
+}
+
+#[test]
 fn arithmetic() {
     all_true(
         "arithmetic",
@@ -980,17 +1003,22 @@ fn gpu_loops_only_copy_what_they_have_to() {
 }
 
 #[test]
-fn gpu_math_agrees_with_the_c_library() {
-    let src = "struct V { x: f64, y: f64, sin: f64, cos: f64, exp: f64, ln: f64, pow: f64, rem: f64, s: f32, p: f32, r: f32 }
-        fn all(v: &mut V) {
-            v.sin = sin(v.x); v.cos = cos(v.x); v.exp = exp(v.x); v.ln = ln(v.x); v.pow = pow(v.x, v.y); v.rem = v.x % v.y;
-            v.s = sin(v.x as f32); v.p = pow(v.x as f32, v.y as f32); v.r = v.x as f32 % v.y as f32;
+fn math_for_gpus_and_vectors_agrees_with_the_c_library() {
+    let src = "struct V { x: f64, y: f64, sin: f64, cos: f64, exp: f64, ln: f64, pow: f64, rem: f64,
+            s: f32, c: f32, e: f32, l: f32, p: f32, r: f32 }
+        fn all(x: f64, y: f64) -> V {
+            let a = x as f32; let b = y as f32;
+            return V { x: x, y: y, sin: sin(x), cos: cos(x), exp: exp(x), ln: ln(x), pow: pow(x, y), rem: x % y,
+                s: sin(a), c: cos(a), e: exp(a), l: ln(a), p: pow(a, b), r: a % b };
         }
         fn close(a: f64, b: f64, by: f64) -> bool {
-            return a != a && b != b || a == b && 1.0 / a == 1.0 / b || abs(a - b) <= abs(b) * by;
+            if a == b { return 1.0 / a == 1.0 / b; }
+            return a != a && b != b || abs(a - b) <= abs(b) * by;
         }
         // The C library may turn a result below the smallest `f32` into zero.
-        fn close32(a: f32, b: f32) -> bool { return close(a as f64, b as f64, 1.3e-7) || abs(a as f64 - b as f64) < 1.5e-45; }
+        fn close32(a: f32, b: f32) -> bool {
+            return close(a as f64, b as f64, 1.3e-7) || a != b && abs(a as f64 - b as f64) < 1.5e-45;
+        }
         fn special(i: usize) -> f64 {
             let inf = 1.0 / 0.0;
             if i < 6 { return (i as f64 - 3.0) * 0.5; } if i == 6 { return inf; } if i == 7 { return -inf; }
@@ -998,26 +1026,42 @@ fn gpu_math_agrees_with_the_c_library() {
             if i == 12 { return 5e-324; } if i == 13 { return 9007199254740993.0; } if i == 14 { return 3.0; } return -7.0;
         }
         fn main() {
-            let mut a = soa[V; 20000]; let mut wrong = 0;
+            let mut a = soa[V; 20000]; let mut wrong = 0; let mut h = 0.0;
             for i in 0..a.len {
                 if i < 256 { a[i].x = special(i / 16); a[i].y = special(i % 16); continue; }
                 a[i].x = (i as f64 - 9000.0) * 0.0371; a[i].y = (i * 7919 % 1000) as f64 * 0.021 - 7.3;
                 if i % 3 == 0 { a[i].x = abs(a[i].x); } if i % 5 == 0 { a[i].x *= 1e7; } if i % 7 == 0 { a[i].x *= 1e200; }
             }
             let mut b = soa[V; 20000]; for i in 0..b.len { b[i] = a[i]; }
-            gpu for i in 0..a.len { let mut v = a[i]; all(&mut v); a[i] = v; }
+            LOOP i in 0..a.len { a[i] = all(a[i].x, a[i].y); }
             for i in 0..b.len {
-                let mut v = b[i]; all(&mut v); let w = a[i];
+                let v = one(b[i].x, b[i].y); let w = a[i];
                 if !close(w.sin, v.sin, 1e-15) || !close(w.cos, v.cos, 1e-15) || !close(w.exp, v.exp, 1e-15) { wrong += 1; }
                 if !close(w.ln, v.ln, 1e-15) || !close(w.pow, v.pow, 1e-15) || !close(w.rem, v.rem, 0.0) { wrong += 1; }
-                if !close32(w.s, v.s) || !close32(w.p, v.p) { wrong += 1; }
+                if !close32(w.s, v.s) || !close32(w.c, v.c) || !close32(w.e, v.e) { wrong += 1; }
+                if !close32(w.l, v.l) || !close32(w.p, v.p) { wrong += 1; }
+                // Ends up different if a single result does.
+                if w.sin == w.sin { h = h * 0.9 + w.sin; } if w.cos == w.cos { h = h * 0.9 + w.cos; }
+                if abs(w.exp) < 9.0 { h = h * 0.9 + w.exp; } if abs(w.ln) < 999.0 { h = h * 0.9 + w.ln; }
+                if abs(w.pow) < 9.0 { h = h * 0.9 + w.pow; }
+                if i % 1000 == 999 { print(h, w.s, w.c, w.e, w.l, w.p); }
                 if !close(w.r as f64, v.r as f64, 0.0) { wrong += 1; }
             }
             print(wrong);
         }";
-    for output in on_gpu_and_cpu("gpu_math_c", src) {
-        assert_eq!((stderr(&output), String::from_utf8_lossy(&output.stdout).trim()), (String::new(), "0"));
-    }
+    // Without a `simd for`, the CPU's version of the loop calls the C library.
+    let all = &src[src.find("fn all").unwrap()..src.find("fn close(").unwrap()];
+    let src = src.replace("fn main", &(all.replace("fn all", "fn one") + "fn main"));
+    let [gpu, cpu] = ["gpu for", "gpu simd for"].map(|each| {
+        let outputs = on_gpu_and_cpu(&each.replace(' ', "_"), &src.replace("LOOP", each));
+        outputs.map(|output| {
+            let text = String::from_utf8(output.stdout.clone()).unwrap();
+            assert_eq!((stderr(&output), text.lines().last()), (String::new(), Some("0")), "{text}");
+            text
+        })
+    });
+    // Vectors calculate exactly what the GPU does.
+    assert!(gpu[0] == cpu[0] && cpu[0] == cpu[1] && cpu[0].lines().count() == 21, "{gpu:?}\n{cpu:?}");
 }
 
 #[test]

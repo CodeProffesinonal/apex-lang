@@ -1,9 +1,13 @@
 
-; ---- Math that GPUs have no instructions for. Only the GPU uses it, the CPU has its C library. ----
+; ---- Math without branches, so that LLVM can turn a `simd for` that uses it into vector code ----
 ;
-; In tests at most 1.1 units in the last place from the exact result, and `apx.rt.fmod` is always exact. The polynomials are
-; Taylor series.
-; shortcut: `f32` goes through these as well, write shorter ones when a program spends its time here.
+; For GPUs, which have no instructions for it, and for `simd for`, where the C library would do one number at a time.
+; In tests at most 1.3 units in the last place from the exact result, and `apx.rt.fmod` is always exact. The versions
+; for `f32` calculate with `double`, so that short polynomials are enough: they nearly always gave the closest `f32`.
+; The polynomials equal the exact function at Chebyshev nodes.
+;
+; To round, 1.5 * 2^52 is added. The whole number is then in the lowest bits, which saves converting it to an `i64`:
+; AVX2 has no instruction for that.
 
 declare i64 @llvm.ctlz.i64(i64, i1)
 
@@ -86,66 +90,29 @@ define internal { i64, double, double } @apx.rt.quarters(double %x) noinline {
   ret { i64, double, double } %result
 }
 
-; The sine of `x` plus a number of quarter turns.
-define internal double @apx.rt.sine(double %x, i64 %turn) {
-entry:
-  %size = call double @llvm.fabs.f64(double %x)
-  %finite = fcmp olt double %size, 0x7FF0000000000000
-  br i1 %finite, label %some, label %none
-none:
-  %nan = fsub double %x, %x
-  ret double %nan
-some:
-  %small = fcmp ole double %size, 0x3FE921FB54442D18
-  br i1 %small, label %ready, label %reduce
-reduce:
-  %parts = call { i64, double, double } @apx.rt.quarters(double %size)
-  %q.size = extractvalue { i64, double, double } %parts, 0
-  %r.size = extractvalue { i64, double, double } %parts, 1
-  %l.size = extractvalue { i64, double, double } %parts, 2
-  %below = fcmp olt double %x, 0.0
-  %q.minus = sub i64 0, %q.size
-  %r.minus = fneg double %r.size
-  %l.minus = fneg double %l.size
-  %q.signed = select i1 %below, i64 %q.minus, i64 %q.size
-  %r.signed = select i1 %below, double %r.minus, double %r.size
-  %l.signed = select i1 %below, double %l.minus, double %l.size
-  br label %ready
-ready:
-  %q.x = phi i64 [ 0, %some ], [ %q.signed, %reduce ]
-  %r = phi double [ %x, %some ], [ %r.signed, %reduce ]
-  %l = phi double [ 0.0, %some ], [ %l.signed, %reduce ]
-  %q = add i64 %q.x, %turn
+; The sine of `r + l` plus `q` quarter turns, where `l` is far smaller than `r`.
+define internal double @apx.rt.turned(double %r, double %l, i64 %q) alwaysinline {
   %z = fmul double %r, %r
   %z.half = fmul double %z, 0.5
-  %odd.bit = and i64 %q, 1
-  %odd = icmp ne i64 %odd.bit, 0
-  br i1 %odd, label %cosine, label %sine
-sine:
   ; r + r^3 * poly + l * (1 - r^2 / 2)
-  %s6 = call double @llvm.fma.f64(double %z, double 0x3CE952C77030AD4A, double 0xBD6AE7F3E733B81F)
-  %s5 = call double @llvm.fma.f64(double %z, double %s6, double 0x3DE6124613A86D09)
-  %s4 = call double @llvm.fma.f64(double %z, double %s5, double 0xBE5AE64567F544E4)
-  %s3 = call double @llvm.fma.f64(double %z, double %s4, double 0x3EC71DE3A556C734)
-  %s2 = call double @llvm.fma.f64(double %z, double %s3, double 0xBF2A01A01A01A01A)
-  %s1 = call double @llvm.fma.f64(double %z, double %s2, double 0x3F81111111111111)
+  %s4 = call double @llvm.fma.f64(double %z, double 0x3DE5E098556D302E, double 0xBE5AE60069E53EF1)
+  %s3 = call double @llvm.fma.f64(double %z, double %s4, double 0x3EC71DE379252004)
+  %s2 = call double @llvm.fma.f64(double %z, double %s3, double 0xBF2A01A019E80693)
+  %s1 = call double @llvm.fma.f64(double %z, double %s2, double 0x3F81111111110BA5)
   %sin.poly = call double @llvm.fma.f64(double %z, double %s1, double 0xBFC5555555555555)
   %cube = fmul double %r, %z
-  %l.part = call double @llvm.fma.f64(double %z.half, double %l, double 0.0)
+  %l.part = fmul double %z.half, %l
   %l.rest = fsub double %l, %l.part
   %sin.rest = call double @llvm.fma.f64(double %cube, double %sin.poly, double %l.rest)
   %sin.sum = fadd double %r, %sin.rest
   ; Keeps the sign of -0.
-  %tiny = fcmp olt double %size, 0x3E40000000000000
-  %sin = select i1 %tiny, double %r, double %sin.sum
-  br label %end
-cosine:
+  %zero = fcmp oeq double %r, 0.0
+  %sin = select i1 %zero, double %r, double %sin.sum
   ; 1 - r^2 / 2 + r^4 * poly - r * l, with what the first subtraction loses.
-  %c5 = call double @llvm.fma.f64(double %z, double 0x3D2AE7F3E733B81F, double 0xBDA93974A8C07C9D)
-  %c4 = call double @llvm.fma.f64(double %z, double %c5, double 0x3E21EED8EFF8D898)
-  %c3 = call double @llvm.fma.f64(double %z, double %c4, double 0xBE927E4FB7789F5C)
-  %c2 = call double @llvm.fma.f64(double %z, double %c3, double 0x3EFA01A01A01A01A)
-  %c1 = call double @llvm.fma.f64(double %z, double %c2, double 0xBF56C16C16C16C17)
+  %c4 = call double @llvm.fma.f64(double %z, double 0xBDA907C0E63ADBB6, double 0x3E21EEB66B683028)
+  %c3 = call double @llvm.fma.f64(double %z, double %c4, double 0xBE927E4FA15BD814)
+  %c2 = call double @llvm.fma.f64(double %z, double %c3, double 0x3EFA01A019F4D0ED)
+  %c1 = call double @llvm.fma.f64(double %z, double %c2, double 0xBF56C16C16C16960)
   %cos.poly = call double @llvm.fma.f64(double %z, double %c1, double 0x3FA5555555555555)
   %one = fsub double 1.0, %z.half
   %one.lost.0 = fsub double 1.0, %one
@@ -156,30 +123,171 @@ cosine:
   %cos.rest.0 = call double @llvm.fma.f64(double %fourth, double %cos.poly, double %rl.minus)
   %cos.rest = fadd double %one.lost, %cos.rest.0
   %cos = fadd double %one, %cos.rest
-  br label %end
-end:
-  %value = phi double [ %sin, %sine ], [ %cos, %cosine ]
-  %value.minus = fneg double %value
-  %back.bit = and i64 %q, 2
-  %back = icmp ne i64 %back.bit, 0
-  %result = select i1 %back, double %value.minus, double %value
+  %odd.bit = and i64 %q, 1
+  %odd = icmp ne i64 %odd.bit, 0
+  %value = select i1 %odd, double %cos, double %sin
+  %back.0 = shl i64 %q, 62
+  %back = and i64 %back.0, -9223372036854775808
+  %value.bits = bitcast double %value to i64
+  %result.bits = xor i64 %value.bits, %back
+  %result = bitcast i64 %result.bits to double
   ret double %result
 }
 
-define internal double @apx.rt.sin(double %x) {
+; The sine of `x` plus a number of quarter turns, for the angles that `apx.rt.sine` leaves out.
+define internal double @apx.rt.far(double %x, i64 %turn) noinline memory(none) nounwind willreturn {
+  %size = call double @llvm.fabs.f64(double %x)
+  %finite = fcmp olt double %size, 0x7FF0000000000000
+  br i1 %finite, label %some, label %none
+none:
+  %nan = fsub double %x, %x
+  ret double %nan
+some:
+  %parts = call { i64, double, double } @apx.rt.quarters(double %size)
+  %q.size = extractvalue { i64, double, double } %parts, 0
+  %r.size = extractvalue { i64, double, double } %parts, 1
+  %l.size = extractvalue { i64, double, double } %parts, 2
+  %below = fcmp olt double %x, 0.0
+  %q.minus = sub i64 0, %q.size
+  %r.minus = fneg double %r.size
+  %l.minus = fneg double %l.size
+  %q.signed = select i1 %below, i64 %q.minus, i64 %q.size
+  %r = select i1 %below, double %r.minus, double %r.size
+  %l = select i1 %below, double %l.minus, double %l.size
+  %q = add i64 %q.signed, %turn
+  %result = call double @apx.rt.turned(double %r, double %l, i64 %q)
+  ret double %result
+}
+
+; The sine of `x` plus a number of quarter turns.
+define internal double @apx.rt.sine(double %x, i64 %turn) alwaysinline {
+  ; x - q * pi/2, with pi/2 in three parts. The first step is exact.
+  %q.raised = call double @llvm.fma.f64(double %x, double 0x3FE45F306DC9C883, double 0x4338000000000000)
+  %q.bits = bitcast double %q.raised to i64
+  %q.float = fsub double %q.raised, 0x4338000000000000
+  %q.minus = fneg double %q.float
+  %r.0 = call double @llvm.fma.f64(double %q.minus, double 0x3FF921FB54442D18, double %x)
+  %p = fmul double %q.minus, 0x3C91A62633145C07
+  %p.minus = fneg double %p
+  %p.lost = call double @llvm.fma.f64(double %q.minus, double 0x3C91A62633145C07, double %p.minus)
+  %r = fadd double %r.0, %p
+  %l.0 = fsub double %r.0, %r
+  %l.1 = fadd double %l.0, %p
+  %l.2 = fadd double %l.1, %p.lost
+  %l = call double @llvm.fma.f64(double %q.minus, double 0xB91F1976B7ED8FBC, double %l.2)
+  %q = add i64 %q.bits, %turn
+  %near.value = call double @apx.rt.turned(double %r, double %l, i64 %q)
+  %result = call double @apx.rt.unless.far(double %x, i64 %turn, double %near.value)
+  ret double %result
+}
+
+; Up to 2^40, `near` is right.
+define internal double @apx.rt.unless.far(double %x, i64 %turn, double %near.value) alwaysinline {
+entry:
+  %size = call double @llvm.fabs.f64(double %x)
+  %near = fcmp olt double %size, 0x4270000000000000
+  br i1 %near, label %end, label %far, !prof !{!"branch_weights", i32 1000000, i32 1}
+far:
+  ; LLVM only makes vector code from a loop with a call in it if there is a vector version of the function. It then
+  ; prefers to branch around this call, because no CPU has vectors that fit `apx.rt.far.v64`.
+  %far.value = call double @apx.rt.far(double %x, i64 %turn) "vector-function-abi-variant"="_ZGV_LLVM_M64vu_apx.rt.far(apx.rt.far.v64)"
+  br label %end
+end:
+  %result = phi double [ %near.value, %entry ], [ %far.value, %far ]
+  ret double %result
+}
+
+define internal <64 x double> @apx.rt.far.v64(<64 x double> %x, i64 %turn, <64 x i1> %mask) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %end ]
+  %results = phi <64 x double> [ zeroinitializer, %entry ], [ %results.next, %end ]
+  %on = extractelement <64 x i1> %mask, i64 %i
+  br i1 %on, label %far, label %end
+far:
+  %one = extractelement <64 x double> %x, i64 %i
+  %value = call double @apx.rt.far(double %one, i64 %turn)
+  br label %end
+end:
+  %result = phi double [ 0.0, %loop ], [ %value, %far ]
+  %results.next = insertelement <64 x double> %results, double %result, i64 %i
+  %next = add i64 %i, 1
+  %more = icmp ult i64 %next, 64
+  br i1 %more, label %loop, label %done
+done:
+  ret <64 x double> %results.next
+}
+
+define internal double @apx.rt.sin.f64(double %x) alwaysinline {
   %result = call double @apx.rt.sine(double %x, i64 0)
   ret double %result
 }
 
-define internal double @apx.rt.cos(double %x) {
+define internal double @apx.rt.cos.f64(double %x) alwaysinline {
   %result = call double @apx.rt.sine(double %x, i64 1)
   ret double %result
 }
 
+; The sine of `r`, from -pi/2 to pi/2, or minus that if `q` is odd.
+define internal double @apx.rt.half.turned(double %r, i64 %q) alwaysinline {
+  %z = fmul double %r, %r
+  %s3 = call double @llvm.fma.f64(double %z, double 0xBE59DAD9AAF55915, double 0x3EC71966D40F5096)
+  %s2 = call double @llvm.fma.f64(double %z, double %s3, double 0xBF2A01904FA690DA)
+  %s1 = call double @llvm.fma.f64(double %z, double %s2, double 0x3F811110FD9738C0)
+  %poly = call double @llvm.fma.f64(double %z, double %s1, double 0xBFC555555545F1AA)
+  %factor = call double @llvm.fma.f64(double %z, double %poly, double 1.0)
+  %value = fmul double %r, %factor
+  %back = shl i64 %q, 63
+  %value.bits = bitcast double %value to i64
+  %result.bits = xor i64 %value.bits, %back
+  %result = bitcast i64 %result.bits to double
+  ret double %result
+}
+
+define internal float @apx.rt.sin.f32(float %x.float) alwaysinline {
+  %x = fpext float %x.float to double
+  ; x - q * pi
+  %q.raised = call double @llvm.fma.f64(double %x, double 0x3FD45F306DC9C883, double 0x4338000000000000)
+  %q = bitcast double %q.raised to i64
+  %q.float = fsub double %q.raised, 0x4338000000000000
+  %q.minus = fneg double %q.float
+  %r.0 = call double @llvm.fma.f64(double %q.minus, double 0x400921FB54442D18, double %x)
+  %r = call double @llvm.fma.f64(double %q.minus, double 0x3CA1A62633145C07, double %r.0)
+  %near.value = call double @apx.rt.half.turned(double %r, i64 %q)
+  %value = call double @apx.rt.unless.far(double %x, i64 0, double %near.value)
+  %result = fptrunc double %value to float
+  ret float %result
+}
+
+define internal float @apx.rt.cos.f32(float %x.float) alwaysinline {
+  %x = fpext float %x.float to double
+  ; x - (q - 1/2) * pi
+  %x.turns = call double @llvm.fma.f64(double %x, double 0x3FD45F306DC9C883, double 0.5)
+  %q.raised = fadd double %x.turns, 0x4338000000000000
+  %q.bits = bitcast double %q.raised to i64
+  %q = add i64 %q.bits, 1
+  %q.whole = fsub double %q.raised, 0x4338000000000000
+  %q.minus = fsub double 0.5, %q.whole
+  %r.0 = call double @llvm.fma.f64(double %q.minus, double 0x400921FB54442D18, double %x)
+  %r = call double @llvm.fma.f64(double %q.minus, double 0x3CA1A62633145C07, double %r.0)
+  %near.value.minus = call double @apx.rt.half.turned(double %r, i64 %q)
+  %near.value = fneg double %near.value.minus
+  %value = call double @apx.rt.unless.far(double %x, i64 1, double %near.value)
+  %result = fptrunc double %value to float
+  ret float %result
+}
+
 ; e^(x + low), where `low` is far smaller than `x`.
-define internal double @apx.rt.exp.wide(double %x, double %low) {
-  %n.exact = fmul double %x, 0x3FF71547652B82FE
-  %n = call double @llvm.rint.f64(double %n.exact)
+define internal double @apx.rt.exp.wide(double %x.any, double %low) alwaysinline {
+  ; Beyond this it is infinity or 0 in any case. NaN stays.
+  %huge = fcmp ogt double %x.any, 800.0
+  %x.0 = select i1 %huge, double 800.0, double %x.any
+  %tiny = fcmp olt double %x.0, -800.0
+  %x = select i1 %tiny, double -800.0, double %x.0
+  %n.raised = call double @llvm.fma.f64(double %x, double 0x3FF71547652B82FE, double 0x4338000000000000)
+  %n.bits = bitcast double %n.raised to i64
+  %n = fsub double %n.raised, 0x4338000000000000
   %n.minus = fneg double %n
   ; x - n * ln(2). The high part of ln(2) ends in zeros, so the first step is exact.
   %r = call double @llvm.fma.f64(double %n.minus, double 0x3FE62E4200000000, double %x)
@@ -187,62 +295,105 @@ define internal double @apx.rt.exp.wide(double %x, double %low) {
   %s = fadd double %r, %r.low
   %s.lost.0 = fsub double %r, %s
   %s.lost = fadd double %s.lost.0, %r.low
-  %p10 = call double @llvm.fma.f64(double %s, double 0x3DE6124613A86D09, double 0x3E21EED8EFF8D898)
-  %p9 = call double @llvm.fma.f64(double %s, double %p10, double 0x3E5AE64567F544E4)
-  %p8 = call double @llvm.fma.f64(double %s, double %p9, double 0x3E927E4FB7789F5C)
-  %p7 = call double @llvm.fma.f64(double %s, double %p8, double 0x3EC71DE3A556C734)
-  %p6 = call double @llvm.fma.f64(double %s, double %p7, double 0x3EFA01A01A01A01A)
-  %p5 = call double @llvm.fma.f64(double %s, double %p6, double 0x3F2A01A01A01A01A)
-  %p4 = call double @llvm.fma.f64(double %s, double %p5, double 0x3F56C16C16C16C17)
-  %p3 = call double @llvm.fma.f64(double %s, double %p4, double 0x3F81111111111111)
-  %p2 = call double @llvm.fma.f64(double %s, double %p3, double 0x3FA5555555555555)
-  %p1 = call double @llvm.fma.f64(double %s, double %p2, double 0x3FC5555555555555)
+  %p9 = call double @llvm.fma.f64(double %s, double 0x3E21F7340DBC337E, double 0x3E5AF4E554377204)
+  %p8 = call double @llvm.fma.f64(double %s, double %p9, double 0x3E927E4DB46CDDD1)
+  %p7 = call double @llvm.fma.f64(double %s, double %p8, double 0x3EC71DE01FDBF9CA)
+  %p6 = call double @llvm.fma.f64(double %s, double %p7, double 0x3EFA01A01A6E1E2A)
+  %p5 = call double @llvm.fma.f64(double %s, double %p6, double 0x3F2A01A01ABF85AB)
+  %p4 = call double @llvm.fma.f64(double %s, double %p5, double 0x3F56C16C16C162C3)
+  %p3 = call double @llvm.fma.f64(double %s, double %p4, double 0x3F811111111100BE)
+  %p2 = call double @llvm.fma.f64(double %s, double %p3, double 0x3FA5555555555556)
+  %p1 = call double @llvm.fma.f64(double %s, double %p2, double 0x3FC5555555555557)
   %poly = call double @llvm.fma.f64(double %s, double %p1, double 0x3FE0000000000000)
   %square = fmul double %s, %s
   %rest = call double @llvm.fma.f64(double %square, double %poly, double %s.lost)
   %above = fadd double %s, %rest
   %value = fadd double 1.0, %above
   ; Times 2^n in two steps, because 2^n alone can be too large or too small.
-  %n.int = call i64 @llvm.fptosi.sat.i64.f64(double %n)
-  %n.1 = ashr i64 %n.int, 1
-  %n.2 = sub i64 %n.int, %n.1
-  %e.1 = add i64 %n.1, 1023
-  %e.2 = add i64 %n.2, 1023
+  %n.int = sub i64 %n.bits, 4843621399236968448
+  %e = add i64 %n.int, 2046
+  %e.1 = lshr i64 %e, 1
+  %e.2 = sub i64 %e, %e.1
   %b.1 = shl i64 %e.1, 52
   %b.2 = shl i64 %e.2, 52
   %f.1 = bitcast i64 %b.1 to double
   %f.2 = bitcast i64 %b.2 to double
-  %scaled.1 = fmul double %value, %f.1
-  %scaled = fmul double %scaled.1, %f.2
-  %huge = fcmp ogt double %x, 710.0
-  %tiny = fcmp olt double %x, -746.0
-  %nan = fcmp uno double %x, 0.0
-  %result.1 = select i1 %huge, double 0x7FF0000000000000, double %scaled
-  %result.2 = select i1 %tiny, double 0.0, double %result.1
-  %result = select i1 %nan, double %x, double %result.2
+  %scaled = fmul double %value, %f.1
+  %result = fmul double %scaled, %f.2
   ret double %result
 }
 
-define internal double @apx.rt.exp(double %x) {
+define internal double @apx.rt.exp.f64(double %x) alwaysinline {
   %result = call double @apx.rt.exp.wide(double %x, double 0.0)
   ret double %result
 }
 
-; The logarithm of a positive finite number as the sum of two, good for about 65 bits.
-define internal { double, double } @apx.rt.ln.wide(double %x) {
+; Good for `f32`, whose results all lie between e^-200 and e^200.
+define internal double @apx.rt.exp.short(double %x.any) alwaysinline {
+  %huge = fcmp ogt double %x.any, 200.0
+  %x.0 = select i1 %huge, double 200.0, double %x.any
+  %tiny = fcmp olt double %x.0, -200.0
+  %x = select i1 %tiny, double -200.0, double %x.0
+  %n.raised = call double @llvm.fma.f64(double %x, double 0x3FF71547652B82FE, double 0x4338000000000000)
+  %n.bits = bitcast double %n.raised to i64
+  %n = fsub double %n.raised, 0x4338000000000000
+  %n.minus = fneg double %n
+  %r = call double @llvm.fma.f64(double %n.minus, double 0x3FE62E42FEFA39EF, double %x)
+  %p7 = call double @llvm.fma.f64(double %r, double 0x3EFA113930CCBFF5, double 0x3F2A152099DA25BA)
+  %p6 = call double @llvm.fma.f64(double %r, double %p7, double 0x3F56C1685542FCB2)
+  %p5 = call double @llvm.fma.f64(double %r, double %p6, double 0x3F81110C5ED7D6C9)
+  %p4 = call double @llvm.fma.f64(double %r, double %p5, double 0x3FA5555555C910D6)
+  %p3 = call double @llvm.fma.f64(double %r, double %p4, double 0x3FC555555676C1BB)
+  %p2 = call double @llvm.fma.f64(double %r, double %p3, double 0x3FE0000000000000)
+  %p1 = call double @llvm.fma.f64(double %r, double %p2, double 0x3FF0000000000000)
+  %value = call double @llvm.fma.f64(double %r, double %p1, double 0x3FF0000000000000)
+  %e = add i64 %n.bits, 1023
+  %b = shl i64 %e, 52
+  %scale = bitcast i64 %b to double
+  %result = fmul double %value, %scale
+  ret double %result
+}
+
+define internal float @apx.rt.exp.f32(float %x.float) alwaysinline {
+  %x = fpext float %x.float to double
+  %value = call double @apx.rt.exp.short(double %x)
+  %result = fptrunc double %value to float
+  ret float %result
+}
+
+; Splits a positive finite number into m * 2^k, with m from sqrt(1/2) to sqrt(2).
+define internal { double, double } @apx.rt.split(double %x) alwaysinline {
   %subnormal = fcmp olt double %x, 0x0010000000000000
   %raised = fmul double %x, 0x4350000000000000
   %normal = select i1 %subnormal, double %raised, double %x
-  %offset = select i1 %subnormal, i64 -54, i64 0
-  ; x = m * 2^k, with m from sqrt(1/2) to sqrt(2).
-  %bits = bitcast double %normal to i64
-  %past = sub i64 %bits, 4604544271217802189
-  %k.0 = ashr i64 %past, 52
-  %k.bits = shl i64 %k.0, 52
-  %m.bits = sub i64 %bits, %k.bits
+  %offset = select i1 %subnormal, double 0x4330000000000436, double 0x4330000000000400
+  %result = call { double, double } @apx.rt.split.normal(double %normal, double %offset)
+  ret { double, double } %result
+}
+
+; The same for a number that is not subnormal. `offset` is 2^52 + 1024, or more to get a smaller `k`.
+define internal { double, double } @apx.rt.split.normal(double %x, double %offset) alwaysinline {
+  %bits = bitcast double %x to i64
+  ; 1024 more than `k`, because AVX2 only shifts zeros into an `i64`. In the lowest bits of 2^52, that is a `double`.
+  %past = sub i64 %bits, -7141747209585715
+  %k.raised = lshr i64 %past, 52
+  %k.bits = or i64 %k.raised, 4841369599423283200
+  %k.float = bitcast i64 %k.bits to double
+  %k = fsub double %k.float, %offset
+  %past.k = and i64 %past, -4503599627370496
+  %m.raised = sub i64 %bits, %past.k
+  %m.bits = add i64 %m.raised, 4611686018427387904
   %m = bitcast i64 %m.bits to double
-  %k.int = add i64 %k.0, %offset
-  %k = sitofp i64 %k.int to double
+  %result.0 = insertvalue { double, double } poison, double %m, 0
+  %result = insertvalue { double, double } %result.0, double %k, 1
+  ret { double, double } %result
+}
+
+; The logarithm of a positive finite number as the sum of two, good for about 65 bits.
+define internal { double, double } @apx.rt.ln.wide(double %x) alwaysinline {
+  %split = call { double, double } @apx.rt.split(double %x)
+  %m = extractvalue { double, double } %split, 0
+  %k = extractvalue { double, double } %split, 1
   ; s = (m - 1) / (m + 1), and ln(m) = 2 s + 2/3 s^3 + 2/5 s^5 + ...
   %f = fsub double %m, 1.0
   %t = fadd double %m, 1.0
@@ -271,15 +422,12 @@ define internal { double, double } @apx.rt.ln.wide(double %x) {
   %d.lost = call double @llvm.fma.f64(double %cube, double 0x3FE5555555555555, double %d.minus)
   %d.lost.2 = call double @llvm.fma.f64(double %cube, double 0x3C85555555555555, double %d.lost)
   %d.low = call double @llvm.fma.f64(double %cube.low, double 0x3FE5555555555555, double %d.lost.2)
-  %q9 = call double @llvm.fma.f64(double %z, double 0x3FB47AE147AE147B, double 0x3FB642C8590B2164)
-  %q8 = call double @llvm.fma.f64(double %z, double %q9, double 0x3FB8618618618618)
-  %q7 = call double @llvm.fma.f64(double %z, double %q8, double 0x3FBAF286BCA1AF28)
-  %q6 = call double @llvm.fma.f64(double %z, double %q7, double 0x3FBE1E1E1E1E1E1E)
-  %q5 = call double @llvm.fma.f64(double %z, double %q6, double 0x3FC1111111111111)
-  %q4 = call double @llvm.fma.f64(double %z, double %q5, double 0x3FC3B13B13B13B14)
-  %q3 = call double @llvm.fma.f64(double %z, double %q4, double 0x3FC745D1745D1746)
-  %q2 = call double @llvm.fma.f64(double %z, double %q3, double 0x3FCC71C71C71C71C)
-  %q1 = call double @llvm.fma.f64(double %z, double %q2, double 0x3FD2492492492492)
+  %q6 = call double @llvm.fma.f64(double %z, double 0x3FBE02E6FFF27908, double 0x3FBDF7CC8E5FA539)
+  %q5 = call double @llvm.fma.f64(double %z, double %q6, double 0x3FC1118C7E4B0917)
+  %q4 = call double @llvm.fma.f64(double %z, double %q5, double 0x3FC3B1395D2190C1)
+  %q3 = call double @llvm.fma.f64(double %z, double %q4, double 0x3FC745D177A96056)
+  %q2 = call double @llvm.fma.f64(double %z, double %q3, double 0x3FCC71C71C6EAA10)
+  %q1 = call double @llvm.fma.f64(double %z, double %q2, double 0x3FD2492492492521)
   %poly = call double @llvm.fma.f64(double %z, double %q1, double 0x3FD999999999999A)
   %fifth = fmul double %cube, %z
   %rest.0 = call double @llvm.fma.f64(double %fifth, double %poly, double %d.low)
@@ -303,70 +451,137 @@ define internal { double, double } @apx.rt.ln.wide(double %x) {
   ret { double, double } %result
 }
 
-define internal double @apx.rt.ln(double %x) {
-  %parts = call { double, double } @apx.rt.ln.wide(double %x)
-  %value = extractvalue { double, double } %parts, 0
+; `value`, or infinity if `x` is infinite, minus infinity if it is 0, and NaN if it is NaN or negative.
+define internal double @apx.rt.ln.rules(double %x, double %value) alwaysinline {
   %finite = fcmp olt double %x, 0x7FF0000000000000
   %zero = fcmp oeq double %x, 0.0
   %negative = fcmp olt double %x, 0.0
-  ; Infinity and NaN stay as they are.
   %result.1 = select i1 %finite, double %value, double %x
   %result.2 = select i1 %zero, double 0xFFF0000000000000, double %result.1
   %result = select i1 %negative, double 0x7FF8000000000000, double %result.2
   ret double %result
 }
 
-; Follows the C standard for zeros, infinities and NaNs.
-define internal double @apx.rt.pow(double %x, double %y) {
+define internal double @apx.rt.log.f64(double %x) alwaysinline {
+  %split = call { double, double } @apx.rt.split(double %x)
+  %m = extractvalue { double, double } %split, 0
+  %k = extractvalue { double, double } %split, 1
+  ; With f = m - 1 and s = f / (2 + f): ln(m) = f - f^2 / 2 + s * (f^2 / 2 + z * poly). Only small parts get rounded.
+  %f = fsub double %m, 1.0
+  %t = fadd double %f, 2.0
+  %s = fdiv double %f, %t
+  %z = fmul double %s, %s
+  %q6 = call double @llvm.fma.f64(double %z, double 0x3FC0C04595972AB8, double 0x3FC0FBE83C2CBCF3)
+  %q5 = call double @llvm.fma.f64(double %z, double %q6, double 0x3FC3B1C360763B8A)
+  %q4 = call double @llvm.fma.f64(double %z, double %q5, double 0x3FC745CF901605F7)
+  %q3 = call double @llvm.fma.f64(double %z, double %q4, double 0x3FCC71C720160B47)
+  %q2 = call double @llvm.fma.f64(double %z, double %q3, double 0x3FD2492492476C87)
+  %q1 = call double @llvm.fma.f64(double %z, double %q2, double 0x3FD9999999999A38)
+  %poly = call double @llvm.fma.f64(double %z, double %q1, double 0x3FE5555555555555)
+  %f.half = fmul double %f, 0.5
+  %square = fmul double %f, %f.half
+  %inner = call double @llvm.fma.f64(double %z, double %poly, double %square)
+  %k.low = fmul double %k, 0x3E9FDF473DE6AF28
+  %small = call double @llvm.fma.f64(double %s, double %inner, double %k.low)
+  %less = fsub double %square, %small
+  %rest = fsub double %f, %less
+  %value = call double @llvm.fma.f64(double %k, double 0x3FE62E4200000000, double %rest)
+  %result = call double @apx.rt.ln.rules(double %x, double %value)
+  ret double %result
+}
+
+; Good for `f32`. None of those are subnormal as a `double`.
+define internal double @apx.rt.ln.short(double %x) alwaysinline {
+  %split = call { double, double } @apx.rt.split.normal(double %x, double 0x4330000000000400)
+  %m = extractvalue { double, double } %split, 0
+  %k = extractvalue { double, double } %split, 1
+  %f = fsub double %m, 1.0
+  %t = fadd double %m, 1.0
+  %s = fdiv double %f, %t
+  %z = fmul double %s, %s
+  %q3 = call double @llvm.fma.f64(double %z, double 0x3FC8C8CB725E2DB5, double 0x3FCC67AD18010D25)
+  %q2 = call double @llvm.fma.f64(double %z, double %q3, double 0x3FD249323F5FE0A4)
+  %q1 = call double @llvm.fma.f64(double %z, double %q2, double 0x3FD999998CAE671F)
+  %poly = call double @llvm.fma.f64(double %z, double %q1, double 0x3FE5555555564EB7)
+  %cube = fmul double %s, %z
+  %s.twice = fadd double %s, %s
+  %ln.m = call double @llvm.fma.f64(double %cube, double %poly, double %s.twice)
+  %result = call double @llvm.fma.f64(double %k, double 0x3FE62E42FEFA39EF, double %ln.m)
+  ret double %result
+}
+
+define internal float @apx.rt.log.f32(float %x.float) alwaysinline {
+  %x = fpext float %x.float to double
+  %short = call double @apx.rt.ln.short(double %x)
+  %value = call double @apx.rt.ln.rules(double %x, double %short)
+  %result = fptrunc double %value to float
+  ret float %result
+}
+
+; x^y by the rules of the C standard. `usual` is |x|^y, which is only wrong if y = 0 or |x| = 1, and `ln` is the
+; logarithm of |x|.
+define internal double @apx.rt.pow.rules(double %x, double %y, double %ln, double %usual) alwaysinline {
+  %size = call double @llvm.fabs.f64(double %x)
+  %y.zero = fcmp oeq double %y, 0.0
+  %is.one = fcmp oeq double %size, 1.0
+  %y.number = fcmp ord double %y, 0.0
+  %one = and i1 %is.one, %y.number
+  %value = select i1 %one, double 1.0, double %usual
+  ; -0 is negative here too.
+  %x.bits = bitcast double %x to i64
+  %negative = icmp slt i64 %x.bits, 0
+  %y.half = fmul double %y, 0.5
+  %y.floor = call double @llvm.floor.f64(double %y)
+  %y.half.floor = call double @llvm.floor.f64(double %y.half)
+  %part = fcmp one double %y.floor, %y
+  %half.part = fcmp one double %y.half.floor, %y.half
+  %below = fcmp olt double %x, 0.0
+  %finite = fcmp olt double %ln, 0x7FF0000000000000
+  %root.0 = and i1 %below, %finite
+  %root = and i1 %root.0, %part
+  %flip.0 = and i1 %negative, %half.part
+  %whole = xor i1 %part, true
+  %flip = and i1 %flip.0, %whole
+  %value.minus = fneg double %value
+  %signed = select i1 %flip, double %value.minus, double %value
+  %result.0 = select i1 %root, double 0x7FF8000000000000, double %signed
+  ; 1 to any power, and anything to the power of 0, also NaN.
+  %x.one = fcmp oeq double %x, 1.0
+  %always = or i1 %x.one, %y.zero
+  %result = select i1 %always, double 1.0, double %result.0
+  ret double %result
+}
+
+define internal double @apx.rt.pow.f64(double %x, double %y) alwaysinline {
   %size = call double @llvm.fabs.f64(double %x)
   %parts = call { double, double } @apx.rt.ln.wide(double %size)
-  %ln = extractvalue { double, double } %parts, 0
+  %ln.usual = extractvalue { double, double } %parts, 0
   %ln.low = extractvalue { double, double } %parts, 1
+  %ln = call double @apx.rt.ln.rules(double %size, double %ln.usual)
   %p = fmul double %y, %ln
   %p.minus = fneg double %p
   %p.lost = call double @llvm.fma.f64(double %y, double %ln, double %p.minus)
-  %p.low = call double @llvm.fma.f64(double %y, double %ln.low, double %p.lost)
+  %p.low.all = call double @llvm.fma.f64(double %y, double %ln.low, double %p.lost)
+  ; Without this, infinity minus infinity would make it NaN.
+  %p.size = call double @llvm.fabs.f64(double %p)
+  %usable = fcmp olt double %p.size, 800.0
+  %p.low = select i1 %usable, double %p.low.all, double 0.0
   %usual = call double @apx.rt.exp.wide(double %p, double %p.low)
-  ; Zero or infinity to any power, and anything to an infinite power.
-  %y.size = call double @llvm.fabs.f64(double %y)
-  %y.infinite = fcmp oeq double %y.size, 0x7FF0000000000000
-  %x.infinite = fcmp oeq double %size, 0x7FF0000000000000
-  %x.zero = fcmp oeq double %size, 0.0
-  %x.edge = or i1 %x.infinite, %x.zero
-  %edge = or i1 %x.edge, %y.infinite
-  %large = fcmp ogt double %size, 1.0
-  %positive = fcmp ogt double %y, 0.0
-  %same = icmp eq i1 %large, %positive
-  %edge.value.0 = select i1 %same, double 0x7FF0000000000000, double 0.0
-  %is.one = fcmp oeq double %size, 1.0
-  %edge.value = select i1 %is.one, double 1.0, double %edge.value.0
-  %value = select i1 %edge, double %edge.value, double %usual
-  ; A negative number to a whole power, or not a number to any other one.
-  %y.floor = call double @llvm.floor.f64(double %y)
-  %whole = fcmp oeq double %y.floor, %y
-  %y.half = fmul double %y, 0.5
-  %y.half.floor = call double @llvm.floor.f64(double %y.half)
-  %even = fcmp oeq double %y.half.floor, %y.half
-  %odd.0 = xor i1 %even, true
-  %odd = and i1 %whole, %odd.0
-  %x.bits = bitcast double %x to i64
-  %x.signed = icmp slt i64 %x.bits, 0
-  %flip = and i1 %x.signed, %odd
-  %value.minus = fneg double %value
-  %value.signed = select i1 %flip, double %value.minus, double %value
-  %below = fcmp olt double %x, 0.0
-  %fraction = xor i1 %whole, true
-  %inside = xor i1 %edge, true
-  %bad.0 = and i1 %below, %fraction
-  %bad = and i1 %bad.0, %inside
-  %result.1 = select i1 %bad, double 0x7FF8000000000000, double %value.signed
-  %nan = fcmp uno double %x, %y
-  %result.2 = select i1 %nan, double 0x7FF8000000000000, double %result.1
-  %y.zero = fcmp oeq double %y, 0.0
-  %x.one = fcmp oeq double %x, 1.0
-  %one = or i1 %y.zero, %x.one
-  %result = select i1 %one, double 1.0, double %result.2
+  %result = call double @apx.rt.pow.rules(double %x, double %y, double %ln, double %usual)
   ret double %result
+}
+
+define internal float @apx.rt.pow.f32(float %x.float, float %y.float) alwaysinline {
+  %x = fpext float %x.float to double
+  %y = fpext float %y.float to double
+  %size = call double @llvm.fabs.f64(double %x)
+  %ln.usual = call double @apx.rt.ln.short(double %size)
+  %ln = call double @apx.rt.ln.rules(double %size, double %ln.usual)
+  %p = fmul double %y, %ln
+  %usual = call double @apx.rt.exp.short(double %p)
+  %value = call double @apx.rt.pow.rules(double %x, double %y, double %ln, double %usual)
+  %result = fptrunc double %value to float
+  ret float %result
 }
 
 ; What is left of `x` after taking away `y` as often as possible: long division on the bits, 11 at a time.

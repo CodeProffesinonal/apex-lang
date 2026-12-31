@@ -419,6 +419,11 @@ pub fn generate(module: &TypedModule, path: &str, src: &str) -> Code {
     declarations(module, &mut output, &mut out);
     out += SYSTEM;
     out += RUNTIME;
+    if output.uses_math {
+        // LLVM would drop the unused function before it gets to the loops.
+        out += include_str!("runtime/math.ll");
+        out += "@llvm.compiler.used = appending global [1 x ptr] [ptr @apx.rt.far.v64], section \"llvm.metadata\"\n";
+    }
     if output.next_parallel > 0 {
         out += PARALLEL_RUNTIME;
     }
@@ -597,6 +602,14 @@ fn intrinsic(function: Math, ty: Ty) -> &'static str {
     }
 }
 
+/// Whether this CPU can multiply and add in one step. If not, every `fma` in `runtime/math.ll` is a slow call.
+fn has_fma() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return std::arch::is_x86_feature_detected!("fma");
+    #[cfg(not(target_arch = "x86_64"))]
+    true
+}
+
 fn math_declarations() -> String {
     let mut out = String::new();
     for (ty, bits) in [("float", "f32"), ("double", "f64")] {
@@ -729,6 +742,8 @@ struct Output<'m> {
     strings: HashMap<Rc<str>, String>,
     functions: String,
     next_parallel: usize,
+    /// Calls something from `runtime/math.ll`.
+    uses_math: bool,
     /// Metadata of the vectorized loops.
     loops: String,
     next_loop: usize,
@@ -753,6 +768,7 @@ impl<'m> Output<'m> {
             strings: HashMap::new(),
             functions: String::new(),
             next_parallel: 0,
+            uses_math: false,
             loops: String::new(),
             next_loop: 2,
         }
@@ -1804,11 +1820,6 @@ impl<'w, 'm> Writer<'w, 'm> {
             TypedExprKind::Call(id, args) => self.call(*id, args),
             TypedExprKind::Math(function, args) => {
                 let ty = self.value_type(e.ty);
-                if self.output.device && matches!(function, Math::Sin | Math::Cos | Math::Exp | Math::Ln | Math::Pow) {
-                    let args: Vec<_> = args.iter().map(|arg| self.expr(arg)).collect();
-                    let name = if *function == Math::Ln { "ln" } else { intrinsic(*function, e.ty) };
-                    return self.device_math(name, e.ty, &args);
-                }
                 let mut args: Vec<_> = args.iter().map(|arg| format!("{ty} {}", self.expr(arg))).collect();
                 let name = intrinsic(*function, e.ty);
                 if name == "abs" {
@@ -1820,7 +1831,11 @@ impl<'w, 'm> Writer<'w, 'm> {
                     Base::F64 => "f64",
                     _ => ty.as_str(),
                 };
-                self.value(&format!("call {ty} @llvm.{name}.{bits}({})", args.join(", ")))
+                let slow = matches!(function, Math::Sin | Math::Cos | Math::Exp | Math::Ln | Math::Pow);
+                let own = slow && (self.output.device || self.for_simd() && has_fma());
+                self.output.uses_math |= own;
+                let from = if own { "apx.rt" } else { "llvm" };
+                self.value(&format!("call {ty} @{from}.{name}.{bits}({})", args.join(", ")))
             }
             TypedExprKind::Print(args) => {
                 let mut formats = Vec::new();
@@ -1923,12 +1938,9 @@ impl<'w, 'm> Writer<'w, 'm> {
         .unwrap();
     }
 
-    /// Calls a function from `runtime/math.ll`, which only has versions for `f64`.
-    fn device_math(&mut self, name: &str, ty: Ty, args: &[String]) -> String {
-        let wide = Ty::value(Base::F64);
-        let args: Vec<_> = args.iter().map(|arg| format!("double {}", self.cast(arg, ty, wide))).collect();
-        let result = self.value(&format!("call double @apx.rt.{name}({})", args.join(", ")));
-        self.cast(&result, wide, ty)
+    /// Whether LLVM has to be able to turn this code into vector code.
+    fn for_simd(&self) -> bool {
+        self.in_simd || self.function.in_simd
     }
 
     fn call(&mut self, id: FunctionId, args: &[TypedExpr]) -> String {
@@ -1955,7 +1967,7 @@ impl<'w, 'm> Writer<'w, 'm> {
             }
         }
         // A loop only vectorizes once every call in it is inlined.
-        let inline = if self.in_simd || self.function.vectorizable { " alwaysinline" } else { "" };
+        let inline = if self.for_simd() { " alwaysinline" } else { "" };
         let call =
             format!("call {} @apx.{}({}){inline}", self.value_type(callee.ret), callee.name, operands.join(", "));
         if callee.ret.base == Base::Nothing {
@@ -1970,7 +1982,10 @@ impl<'w, 'm> Writer<'w, 'm> {
         use BinaryOp::*;
         let name = self.value_type(ty);
         if self.output.device && ty.is_float() && op == Rem {
-            return self.device_math("fmod", ty, &[l.into(), r.into()]);
+            let wide = Ty::value(Base::F64);
+            let (l, r) = (self.cast(l, ty, wide), self.cast(r, ty, wide));
+            let result = self.value(&format!("call double @apx.rt.fmod(double {l}, double {r})"));
+            return self.cast(&result, wide, ty);
         }
         if ty.is_float() {
             let instruction = match op {
