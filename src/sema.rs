@@ -73,6 +73,16 @@ pub fn check<'src>(program: &Program<'src>) -> std::result::Result<TypedModule<'
             globals.report(err::<()>(span, format!("`{name}` cannot run inside a `simd for`: {why}")));
         }
     }
+    let uses_str = settle(bodies.len(), |id, uses| {
+        let facts = &bodies[id].facts;
+        facts.uses_str || facts.calls.iter().any(|&callee| uses[callee])
+    });
+    for &(callee, span) in bodies.iter().flat_map(|body| &body.facts.gpu_calls) {
+        if uses_str[callee] {
+            let name = bodies[callee].function.name;
+            globals.report(err::<()>(span, format!("`{name}` uses `str`, {NO_STR_ON_GPU}")));
+        }
+    }
     globals.stop_on_errors()?;
 
     let structs = globals.structs;
@@ -84,7 +94,10 @@ pub fn check<'src>(program: &Program<'src>) -> std::result::Result<TypedModule<'
     Ok(TypedModule { structs, constants, functions: functions.collect() })
 }
 
-/// Marks each item once everything it depends on is marked. Items in a dependency cycle never are.
+const NO_STR_ON_GPU: &str = "which cannot be used inside a `gpu for`; move it out of the loop, or use a `parallel for`";
+
+/// Marks every item that is `ok` given the items marked so far, until there are no more. Items that are only `ok` because
+/// of each other never get marked.
 fn settle(count: usize, ok: impl Fn(usize, &[bool]) -> bool) -> Vec<bool> {
     let mut done = vec![false; count];
     loop {
@@ -273,11 +286,12 @@ impl<'src> Globals<'_, 'src> {
             (Value::Int(n), _) => TypedExprKind::Int(n),
             (Value::Float(n), _) => TypedExprKind::Float(n),
             (Value::Bool(b), _) => TypedExprKind::Bool(b),
+            (Value::Str(text), _) => TypedExprKind::Str(text),
             (Value::Struct(values), Base::Struct(id)) => {
                 let fields = values.into_iter().zip(&self.structs[id].fields).enumerate();
                 TypedExprKind::Struct(fields.map(|(i, (value, f))| (i, self.literal(value, f.ty, span))).collect())
             }
-            _ => unreachable!("callers only pass numbers, `bool`s and structs"),
+            _ => unreachable!("callers only pass scalars, `str`s and structs"),
         };
         TypedExpr { kind, ty, span }
     }
@@ -334,6 +348,7 @@ impl<'src> Globals<'_, 'src> {
             TypeKind::F32 => Base::F32,
             TypeKind::F64 => Base::F64,
             TypeKind::Bool => Base::Bool,
+            TypeKind::Str => Base::Str,
             TypeKind::Struct(name) => match self.struct_ids.get(name) {
                 Some(&id) => Base::Struct(id),
                 None => return err(ty.span, format!("unknown type `{name}`")),
@@ -343,6 +358,9 @@ impl<'src> Globals<'_, 'src> {
                 let target_ty = self.resolve(target)?;
                 if target_ty.by != By::Value {
                     return err(ty.span, "a borrow of a borrow is not supported");
+                }
+                if target_ty == Ty::STR && !mutable {
+                    return err(ty.span, "write `str` without the `&`: it only points to its text already");
                 }
                 return Ok(Ty { base: target_ty.base, by: if *mutable { By::Mut } else { By::Shared } });
             }
@@ -433,6 +451,7 @@ impl<'src> Globals<'_, 'src> {
             Base::F32 => "f32".into(),
             Base::F64 => "f64".into(),
             Base::Bool => "bool".into(),
+            Base::Str => "str".into(),
             Base::Struct(id) => self.structs[id].name.to_string(),
             Base::Soa { element, len: None } => format!("soa[{}]", self.structs[element].name),
             Base::Soa { element, len: Some(n) } => format!("soa[{}; {n}]", self.structs[element].name),
@@ -573,8 +592,10 @@ impl Lanes {
 struct Facts {
     /// Has a loop, a new `soa` or a `print`.
     not_vectorizable: bool,
+    uses_str: bool,
     calls: Vec<FunctionId>,
     simd_calls: Vec<(FunctionId, Span)>,
+    gpu_calls: Vec<(FunctionId, Span)>,
 }
 
 struct Checker<'g, 'p, 'src> {
@@ -747,6 +768,10 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
     /// Whether the innermost enclosing loop is a `simd for`. No loop can be inside one.
     fn in_simd(&self) -> bool {
         self.lanes.last().is_some_and(|lanes| lanes.simd)
+    }
+
+    fn in_gpu(&self) -> bool {
+        self.lanes.iter().any(|lanes| lanes.gpu)
     }
 
     fn forbidden_in_lanes(&self, kind: &StmtKind) -> Option<&'static str> {
@@ -1174,6 +1199,19 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
 
     /// `hint` only picks the type of literals. Use `expr_of` to require a type.
     fn expr(&mut self, e: &Expr<'src>, hint: Option<Ty>) -> Result<TypedExpr> {
+        let typed = self.any_expr(e, hint)?;
+        // The text is in the CPU's memory. A struct may still be used for its other fields: those are not of its type.
+        if typed.ty.holds_str(&self.globals.structs) {
+            if self.in_gpu() {
+                let has = if typed.ty.base == Base::Str { "is a `str`" } else { "has a `str` in it" };
+                return err(e.span, format!("this {has}, {NO_STR_ON_GPU}"));
+            }
+            self.facts.uses_str = true;
+        }
+        Ok(typed)
+    }
+
+    fn any_expr(&mut self, e: &Expr<'src>, hint: Option<Ty>) -> Result<TypedExpr> {
         let (kind, ty) = match &e.kind {
             ExprKind::Int(n) => return self.int(*n as i128, hint, e.span),
             ExprKind::Float(n) => {
@@ -1184,6 +1222,7 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
                 (TypedExprKind::Float(*n), ty)
             }
             ExprKind::Bool(b) => (TypedExprKind::Bool(*b), Ty::BOOL),
+            ExprKind::StringLiteral(text) => (TypedExprKind::Str(text.clone()), Ty::STR),
             ExprKind::Var(_) | ExprKind::Field(..) | ExprKind::Index(..) | ExprKind::Unary(UnaryOp::Deref, _) => {
                 return self.read(e, hint);
             }
@@ -1254,8 +1293,9 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
                     None => self.expr(arg, None),
                 };
                 let args = args.iter().map(check).collect::<Result<Vec<_>>>()?;
-                if let Some(x) = args.iter().find(|x| !x.ty.is_scalar()) {
-                    return err(x.span, format!("`print` needs numbers or `bool`s, not {}", self.globals.show(x.ty)));
+                if let Some(x) = args.iter().find(|x| !x.ty.is_scalar() && x.ty != Ty::STR) {
+                    let ty = self.globals.show(x.ty);
+                    return err(x.span, format!("`print` needs numbers, `bool`s or `str`s, not {ty}"));
                 }
                 (TypedExprKind::Print(args), Ty::value(Base::Nothing))
             }
@@ -1380,7 +1420,7 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
     /// Whether the value only depends on literals and `comptime let`s.
     fn is_known(&self, e: &TypedExpr) -> bool {
         match &e.kind {
-            TypedExprKind::Int(_) | TypedExprKind::Float(_) | TypedExprKind::Bool(_) => true,
+            TypedExprKind::Int(_) | TypedExprKind::Float(_) | TypedExprKind::Bool(_) | TypedExprKind::Str(_) => true,
             TypedExprKind::Load(place) | TypedExprKind::Borrow(place) | TypedExprKind::SoaLen(place) => {
                 self.locals[place.root].constant.is_some()
                     && place.path.iter().all(|step| match step {
@@ -1451,6 +1491,9 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
             self.facts.calls.push(id);
             if self.in_simd() {
                 self.facts.simd_calls.push((id, name.span));
+            }
+            if self.in_gpu() {
+                self.facts.gpu_calls.push((id, name.span));
             }
         }
         Ok(call)
@@ -1694,7 +1737,7 @@ mod tests {
         rejects("fn sqrt(x: f32) -> f32 { return x; }", "`sqrt` is built in", "sqrt");
         rejects("fn print(x: f32) { }", "`print` is built in", "print");
         rejects("fn max(x: f32) { }", "`max` is built in", "max");
-        body_rejects("print(a, ps[0]);", "`print` needs numbers or `bool`s, not `Particle`", "ps[0]");
+        body_rejects("print(a, ps[0]);", "`print` needs numbers, `bool`s or `str`s, not `Particle`", "ps[0]");
         body_rejects("print();", "`print` needs at least one value", "print()");
         body_rejects("let x = print(a);", "returns nothing", "print(a)");
         body_accepts("print(a); print(f, n, true, 1.5); print_f32(f); print_f32(1.0); print_f64(1.5); print_i64(-3);");
@@ -1964,6 +2007,62 @@ mod tests {
              fn f() { gpu for i in 0..4 { down(3); } }",
         );
         body_accepts("gpu simd for p in ps { p.x = fma(p.x, f, 1.0); total += p.x; }");
+    }
+
+    #[test]
+    fn strings() {
+        const UNIT: &str =
+            r#"struct Unit { name: str, size: f32 } comptime let METER = Unit { name: "metre", size: 1.0 };"#;
+        accepts(&format!(
+            r#"{UNIT} struct Outer {{ unit: Unit }} comptime let TITLE = pick(true);
+             comptime fn pick(b: bool) -> str {{ if b {{ return "yes"; }} return "no"; }}
+             fn change(s: &mut str) {{ *s = "new"; }}
+             fn f(name: str, u: &Unit) -> str {{
+                 let mut s: str = "a"; s = name; change(&mut s); let o = Outer {{ unit: METER }};
+                 print("Hello, World!"); print("result:", 42, true, s, u.name, o.unit.name, TITLE, pick(false));
+                 parallel for i in 0..4 {{ print("thread", i, name); }}
+                 return s;
+             }}"#
+        ));
+        body_rejects(r#"let x: i32 = "5";"#, "expected `i32`, found `str`", r#""5""#);
+        body_rejects(r#"print_f32("a");"#, "expected `f32`, found `str`", r#""a""#);
+        for operation in [r#""a" + "b""#, r#""a" == "b""#, r#""a" < "b""#, r#"-"a""#, r#""a" && "b""#] {
+            body_rejects(&format!("let x = {operation};"), "this operator does not work on `str`", operation);
+        }
+        body_rejects(r#"let x = "5" as i32;"#, "cannot convert `str` to `i32`", r#""5" as i32"#);
+        body_rejects(r#"let s = "abc"; let n = s.len;"#, "`str` has no fields", "len");
+        rejects("fn f(s: &str) { }", "write `str` without the `&`", "&str");
+
+        // A `soa` has a column for each number, and the CPU's memory is out of reach for a GPU.
+        rejects(&format!("{UNIT} fn f() {{ let s = soa[Unit; 4]; }}"), "but `Unit.name` is `str`", "Unit");
+        rejects(&format!("{UNIT} fn f(s: &soa[Unit]) {{ }}"), "but `Unit.name` is `str`", "Unit");
+        rejects("fn f(s: &soa[str]) { }", "a `soa` holds structs, and `str` is not one", "str");
+        let gpu = |stmts: &str| {
+            format!(
+                r#"{UNIT} fn look(u: &Unit) -> f32 {{ return u.size; }}
+                 fn direct() {{ print("a"); }} fn deep(n: i32) {{ if n > 0 {{ deep(n - 1); }} direct(); }}
+                 fn numbers(n: i32) {{ if n > 0 {{ numbers(n - 1); }} print(n); }}
+                 fn f(name: str, u: Unit) {{ let mut t: f32 = 0.0; gpu for i in 0..4 {{ {stmts} }} }}"#
+            )
+        };
+        let not_there = "cannot be used inside a `gpu for`";
+        for (stmts, at) in [
+            (r#"print("i =", i);"#, r#""i =""#),
+            ("let n = name;", "name"),
+            ("let n = u.name;", "u.name"),
+            ("let v = u;", "u"),
+            ("t += look(&METER);", "&METER"),
+            ("t += look(&u);", "&u"),
+            ("for j in 0..2 { simd for k in 0..2 { let n = METER.name; } }", "METER.name"),
+            // Also when the text is in what the loop calls.
+            ("direct();", "direct"),
+            ("deep(3);", "deep"),
+        ] {
+            rejects(&gpu(stmts), not_there, at);
+        }
+        rejects(&gpu("let n = name;").replace("gpu for", "gpu simd for"), not_there, "name");
+        let numbers = r#"t += u.size * METER.size; numbers(3); let n = comptime { let s = "only here"; 3 };"#;
+        accepts(&gpu(numbers));
     }
 
     #[test]

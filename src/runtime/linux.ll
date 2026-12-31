@@ -21,6 +21,11 @@ define internal void @apx.os.complain(ptr %message, i64 %a, i64 %b) {
   ret void
 }
 
+; Linux always uses UTF-8.
+define internal void @apx.os.utf8() {
+  ret void
+}
+
 define internal void @apx.os.rest() {
   %interrupted = call i32 @pause()
   ret void

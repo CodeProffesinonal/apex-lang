@@ -1,6 +1,8 @@
+use std::rc::Rc;
+
 use crate::ast::*;
 use crate::diagnostics::{Diagnostic, Span};
-use crate::lexer::{Token, TokenKind};
+use crate::lexer::{Token, TokenKind, escape};
 
 type Result<T> = std::result::Result<T, Diagnostic>;
 
@@ -177,6 +179,7 @@ impl<'src> Parser<'_, 'src> {
             TokenKind::F32 => TypeKind::F32,
             TokenKind::F64 => TypeKind::F64,
             TokenKind::Bool => TypeKind::Bool,
+            TokenKind::Str => TypeKind::Str,
             TokenKind::Ident => TypeKind::Struct(token.text),
             TokenKind::Soa => {
                 self.advance();
@@ -437,6 +440,10 @@ impl<'src> Parser<'_, 'src> {
                 self.advance();
                 ExprKind::Bool(token.kind == TokenKind::True)
             }
+            TokenKind::String => {
+                self.advance();
+                ExprKind::StringLiteral(unescape(token.text))
+            }
             TokenKind::LParen => {
                 self.advance();
                 let inner = self.expr()?;
@@ -493,6 +500,16 @@ fn number<'src>(token: Token) -> Result<ExprKind<'src>> {
     value.ok_or_else(|| Diagnostic { message: "number is too large".into(), span: token.span })
 }
 
+/// `literal` still has its quotes. The lexer has checked the escape sequences.
+fn unescape(literal: &str) -> Rc<str> {
+    let mut chars = literal[1..literal.len() - 1].chars();
+    let next = || match chars.next()? {
+        '\\' => escape(chars.next()?),
+        c => Some(c),
+    };
+    std::iter::from_fn(next).collect::<String>().into()
+}
+
 const COMPARISON: u8 = 3;
 
 /// Operator and binding power, in Rust's order. Higher binds tighter.
@@ -540,6 +557,7 @@ mod tests {
             ExprKind::Int(n) => n.to_string(),
             ExprKind::Float(n) => format!("{n:?}"),
             ExprKind::Bool(b) => b.to_string(),
+            ExprKind::StringLiteral(text) => format!("{text:?}"),
             ExprKind::Var(name) => name.to_string(),
             ExprKind::Unary(op, x) => format!("({op:?} {})", show(x)),
             ExprKind::Binary(op, l, r) => format!("({} {op:?} {})", show(l), show(r)),
@@ -627,6 +645,19 @@ mod tests {
     }
 
     #[test]
+    fn string_literals() {
+        assert_eq!(expr(r#"print("energy =", e)"#), r#"print("energy =", e)"#);
+        with_stmts(r#""a\tb\n\r\\n\"é"; "";"#, |s| {
+            let text = |s: &Stmt| match &s.kind {
+                StmtKind::Expr(Expr { kind: ExprKind::StringLiteral(text), .. }) => text.to_string(),
+                other => panic!("{other:?}"),
+            };
+            assert_eq!((text(&s[0]), text(&s[1])), ("a\tb\n\r\\n\"é".into(), "".into()));
+        });
+        assert_eq!(error(r#"fn f() { print("a" "b"); }"#).0, r#"expected `,` or `)`, found `"b"`"#);
+    }
+
+    #[test]
     fn statements() {
         with_stmts("simd for i in 0..n * 2 { } for p in ps { }", |s| {
             let StmtKind::For { simd: true, iter: Iter::Range(a, b), .. } = &s[0].kind else { panic!() };
@@ -652,11 +683,12 @@ mod tests {
     #[test]
     fn types() {
         let p = program(
-            "fn f(a: i32, b: i64, c: usize, d: f32, e: f64, g: bool, h: P, i: &soa[P], j: &mut soa[f32; 2 * N]) {}",
+            "fn f(a: i32, b: i64, c: usize, d: f32, e: f64, g: bool, h: P, i: &soa[P], j: &mut soa[f32; 2 * N], k: str) {}",
         );
         let types: Vec<_> = p.functions[0].params.iter().map(|f| &f.ty.kind).collect();
         use TypeKind::*;
         assert!(matches!(types[..7], [I32, I64, Usize, F32, F64, Bool, Struct("P")]));
+        assert!(matches!(types[9], Str));
         let Ref { mutable: false, target } = types[7] else { panic!() };
         assert!(matches!(target.kind, Soa { len: None, .. }));
         let Ref { mutable: true, target } = types[8] else { panic!() };

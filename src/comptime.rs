@@ -19,6 +19,7 @@ pub enum Value {
     /// An `f32` is kept as the `f64` with exactly the same value.
     Float(f64),
     Bool(bool),
+    Str(Rc<str>),
     Struct(Vec<Value>),
     Soa {
         len: usize,
@@ -267,6 +268,7 @@ impl<'src> Machine<'_, 'src> {
             TypedExprKind::Int(n) => Value::Int(*n),
             TypedExprKind::Float(n) => Value::Float(round(*n, e.ty)),
             TypedExprKind::Bool(b) => Value::Bool(*b),
+            TypedExprKind::Str(text) => Value::Str(text.clone()),
             TypedExprKind::Load(place) => {
                 let address = self.address(place)?;
                 self.read(&address)

@@ -3,11 +3,11 @@ use crate::diagnostics::{Diagnostic, Span};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[rustfmt::skip]
 pub enum TokenKind {
-    Ident, Int, Float,
+    Ident, Int, Float, String,
     // Keywords
     Fn, Struct, Soa, Let, Mut, If, Else, While, For, In, Simd, Parallel, Gpu, Break, Continue, Comptime, Return, As, True, False,
     // Primitive types
-    I32, I64, Usize, F32, F64, Bool,
+    I32, I64, Usize, F32, F64, Bool, Str,
     // Operators
     Plus, Minus, Star, Slash, Percent,
     Eq, PlusEq, MinusEq, StarEq, SlashEq, PercentEq,
@@ -42,6 +42,7 @@ pub fn lex(src: &str) -> Result<Vec<Token<'_>>, Vec<Diagnostic>> {
                 (len, Ok(word_kind(&rest[..len])))
             }
             '0'..='9' => number(rest),
+            '"' => (string(rest, start, &mut errors), Ok(TokenKind::String)),
             _ => match punctuation(rest) {
                 Some((len, kind)) => (len, Ok(kind)),
                 None => (first.len_utf8(), Err(format!("unexpected character `{}`", first.escape_debug()))),
@@ -108,6 +109,7 @@ fn word_kind(word: &str) -> TokenKind {
         "f32" => F32,
         "f64" => F64,
         "bool" => Bool,
+        "str" => Str,
         _ => Ident,
     }
 }
@@ -148,6 +150,46 @@ fn number(s: &str) -> (usize, Result<TokenKind, String>) {
         0 => (len, Ok(kind)),
         n => (len + n, Err(format!("invalid suffix `{}` on number", &s[len..len + n]))),
     }
+}
+
+/// Length of the string literal at the start of `s`, which begins at `start` in the file. A string ends on the line it
+/// starts on, so a forgotten quote does not swallow the rest of the file.
+fn string(s: &str, start: usize, errors: &mut Vec<Diagnostic>) -> usize {
+    let line = s.lines().next().unwrap_or(s);
+    let mut error = |from: usize, to: usize, message: String| {
+        errors.push(Diagnostic { message, span: Span { start: start + from, end: start + to } });
+    };
+    let mut chars = line.char_indices().skip(1);
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '"' => return i + 1,
+            // The end of a string in C, so `printf` would silently leave out the rest.
+            '\0' => error(i, i + 1, "a string cannot contain a zero byte".into()),
+            '\\' => {
+                if let Some((at, c)) = chars.next()
+                    && escape(c).is_none()
+                {
+                    let end = at + c.len_utf8();
+                    let known = r#"`\n`, `\t`, `\r`, `\\` and `\"`"#;
+                    error(i, end, format!("unknown escape sequence `{}`; there are only {known}", &line[i..end]));
+                }
+            }
+            _ => {}
+        }
+    }
+    error(0, line.len(), "this string has no closing `\"` on the same line".into());
+    line.len()
+}
+
+/// What a backslash followed by `c` stands for.
+pub fn escape(c: char) -> Option<char> {
+    Some(match c {
+        'n' => '\n',
+        't' => '\t',
+        'r' => '\r',
+        '\\' | '"' => c,
+        _ => return None,
+    })
 }
 
 /// Two-character operators come first so the longest match wins.
@@ -207,7 +249,7 @@ mod tests {
     }
 
     /// Source text of each error, with its message.
-    fn errors(src: &str) -> Vec<(&str, String)> {
+    fn errors(src: &str) -> Vec<(&str, std::string::String)> {
         lex(src).unwrap_err().into_iter().map(|e| (&src[e.span.start..e.span.end], e.message)).collect()
     }
 
@@ -265,7 +307,39 @@ mod tests {
 
     #[test]
     fn reports_every_error_and_survives_unicode() {
-        let found: Vec<_> = errors("let é = @; \"🚀").into_iter().map(|(text, _)| text).collect();
-        assert_eq!(found, ["é", "@", "\"", "🚀"]);
+        let found: Vec<_> = errors("let é = @; 🚀").into_iter().map(|(text, _)| text).collect();
+        assert_eq!(found, ["é", "@", "🚀"]);
+    }
+
+    #[test]
+    fn strings() {
+        assert_eq!(kinds(r#"print("a", "")"#), [Ident, LParen, String, Comma, String, RParen]);
+        assert_eq!(kinds("str string"), [Str, Ident]);
+        // Neither comments, code nor quotes with a backslash end a string.
+        let src = r#""// { \" 🚀 \\" "\n\t\r""#;
+        let texts: Vec<_> = lex(src).unwrap().iter().map(|t| t.text).collect();
+        assert_eq!(texts, [r#""// { \" 🚀 \\""#, r#""\n\t\r""#, ""]);
+    }
+
+    #[test]
+    fn bad_strings() {
+        // Only the rest of the line belongs to the string, without the line break.
+        let unterminated = "this string has no closing `\"` on the same line";
+        for (src, at) in [
+            ("a \"b c);\n\"d\"", "\"b c);"),
+            ("a \"b\r\n\"d\"", "\"b"),
+            ("\"", "\""),
+            ("\"🚀", "\"🚀"),
+            (r#""a\""#, r#""a\""#),
+            ("\"a\\\nb\"\"", "\"a\\"),
+        ] {
+            assert_eq!(errors(src)[0], (at, unterminated.into()), "{src}");
+        }
+        // Every unknown escape, and only that.
+        let found = errors("\"a\\qb\\é\\0\\n\" + \"\\'\" @");
+        assert_eq!(found.iter().map(|(at, _)| *at).collect::<Vec<_>>(), [r"\q", r"\é", r"\0", r"\'", "@"]);
+        assert!(found[0].1.starts_with(r"unknown escape sequence `\q`; there are only `\n`"), "{}", found[0].1);
+        assert_eq!(errors("\"a\0b\""), [("\0", "a string cannot contain a zero byte".into())]);
+        assert_eq!(errors("\"\\q").len(), 2);
     }
 }

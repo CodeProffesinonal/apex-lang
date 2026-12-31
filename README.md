@@ -46,6 +46,7 @@ Apex runs on 64-bit Windows and Linux with an x86 processor, and needs:
 
 ```text
 cargo build --release
+target/release/apex run examples/hello.apx
 target/release/apex run benchmarks/particles_simd.apx
 ```
 
@@ -125,8 +126,12 @@ What this does and does not show:
 
 ### Types and variables
 
-`i32`, `i64`, `usize`, `f32`, `f64`, `bool`, structs, `soa[T; N]`, and the borrows `&T` and `&mut T`. Variables cannot
-change unless they are declared with `let mut`. Numbers never convert by themselves; use `as`.
+`i32`, `i64`, `usize`, `f32`, `f64`, `bool`, `str`, structs, `soa[T; N]`, and the borrows `&T` and `&mut T`. Variables
+cannot change unless they are declared with `let mut`. Numbers never convert by themselves; use `as`.
+
+A `str` is text that is written in the program: `print("energy =", energy);`. It ends on the same line, and can contain
+`\n`, `\t`, `\r`, `\\` and `\"`. Variables, parameters, structs and `comptime let` can hold a `str`, but a `soa` cannot,
+and a `gpu for` cannot use one.
 
 Every operation has a defined result. Integers wrap around, float-to-integer casts stop at the nearest limit, and a bad
 index or an integer division by zero ends the program with a message and exit code 101.
@@ -273,8 +278,8 @@ fn main() {
 }
 ```
 
-- The rules are those of `parallel for`, and everything else works as usual: `print`, a `soa` for each pass, all
-  built-in functions, and functions that call themselves.
+- The rules are those of `parallel for`, and `str` is not allowed. Everything else works as usual: `print` with numbers,
+  a `soa` for each pass, all built-in functions, and functions that call themselves.
 - **Data stays on the card between loops.** The compiler sees where the CPU uses a field, and it is only copied back
   there. 2,000 short loops over a million elements took 0.3 seconds that way, and 3.8 seconds with copying for every
   loop.
@@ -292,7 +297,7 @@ fn main() {
 
 ### `comptime`
 
-- `comptime let` is a constant: a number, a struct or a whole table. It can be used as the length of a `soa`.
+- `comptime let` is a constant: a number, a `str`, a struct or a whole table. It can be used as the length of a `soa`.
 - `comptime { ... }` is a block that is replaced by its last value.
 - `comptime fn` can be used in both. Calls with only constant arguments are always replaced by their result; other calls
   run in the program like those of any function.
@@ -334,7 +339,7 @@ A mistake that shows up during the calculation, such as a division by zero, is a
 | `sqrt` `floor` `ceil` `sin` `cos` `exp` `ln` `pow(x, y)` | floats |
 | `fma(a, b, c)`: `a * b + c`, rounded once | floats |
 | `abs` `min(a, b)` `max(a, b)` | all numbers |
-| `print(a, b, ...)`: one line with spaces in between | numbers and `bool`s |
+| `print(a, b, ...)`: one line with spaces in between | numbers, `bool`s and `str`s |
 | `print_f32` `print_f64` `print_i64` | one value of that type |
 
 ### Errors
@@ -361,8 +366,9 @@ Syntax errors are reported first. Types and borrows are only checked once there 
 
 - 64-bit x86 processors only. Tested on Windows 11, and on Debian 13 under WSL.
 - `gpu for` needs an NVIDIA card from 2016 or later, and uses only the first one. Tested with a GeForce RTX 5070.
-- No strings, modules, generics, enums or arrays other than `soa`. A `soa` has a fixed length and only holds structs of
-  numbers and `bool`s.
+- No modules, generics, enums or arrays other than `soa`. A `soa` has a fixed length and only holds structs of numbers
+  and `bool`s.
+- A `str` can be printed and passed around, but not joined, compared or read from a file or the keyboard.
 - `parallel for` can only write at the loop's own index, so filling a matrix row by row is not possible yet.
 - `sin`, `cos`, `exp`, `ln` and `pow` have no vector version, so they slow a `simd for` down.
 - Compile-time code stops after 50 million steps.

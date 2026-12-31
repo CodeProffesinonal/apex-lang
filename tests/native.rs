@@ -351,6 +351,101 @@ fn print_writes_numbers() {
     assert_eq!(lines, ["-5", "-5000000000", "18446744073709551615", "0.1", "0.1", "0.333333333333333", "1e+300"]);
 }
 
+/// What a program prints, with `\n` at the end of each line on all systems.
+#[track_caller]
+fn printed(output: &Output) -> String {
+    assert!(output.status.success() && stderr(output).is_empty(), "{}", stderr(output));
+    String::from_utf8(output.stdout.clone()).unwrap().replace("\r\n", "\n")
+}
+
+#[test]
+fn hello_example() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/hello.apx");
+    let output = Command::new(env!("CARGO_BIN_EXE_apex")).args(["run", path]).output().unwrap();
+    assert_eq!(printed(&output), "Hello, World!\n");
+}
+
+#[test]
+fn print_writes_text() {
+    let src = r#"struct Unit { name: str, size: f64, metric: bool }
+        struct Outer { unit: Unit, label: str }
+        comptime let TITLE = "50% %s %d";
+        comptime let METER = Unit { name: "metre", size: 1.0, metric: true };
+        comptime fn pick(n: i32) -> str { if n > 2 { return "many"; } return "few"; }
+        fn change(s: &mut str) { *s = "changed"; }
+        fn show(u: &Unit) { print(u.name, u.size, u.metric); }
+        fn main() {
+            let energy = 1.5;
+            print("energy =", energy); print("result:", 42, true); print(false, "last"); print("");
+            print("tab\tnew\nline \"quoted\" back\\slash", "// no comment");
+            print("zwölf € 🚀"); print(TITLE, METER.name, comptime { let s = "block"; s });
+            for n in 2..4 { print(pick(n as i32)); }
+            let mut s = "before"; let old = s; change(&mut s); print(old, s);
+            let mut o = Outer { unit: METER, label: "label" }; o.unit.name = "yard"; show(&o.unit); show(&METER);
+            let copy = o; print(copy.unit.name, copy.label);
+            parallel for i in 0..64 { if i == 40 { print("thread", i, s, o.label); } }
+        }"#;
+    let expected = "energy = 1.5\nresult: 42 true\nfalse last\n\ntab\tnew\nline \"quoted\" back\\slash // no comment
+zwölf € 🚀\n50% %s %d metre block\nfew\nmany\nbefore changed\nyard 1 true\nmetre 1 true\nyard label
+thread 40 changed label\n";
+    assert_eq!(printed(&apex("text", "run", src, &[])), expected);
+}
+
+#[test]
+fn equal_strings_share_one_constant() {
+    let ir = llvm(
+        "text_ir",
+        r#"struct S { s: str } comptime let C = S { s: "same" }; fn borrow(s: &S) { print(s.s); }
+           fn f() { print("same", 1); print("same"); print("say \"hi\"\n"); borrow(&C); } fn g() -> str { return "same"; }"#,
+    );
+    let constants: Vec<_> = ir.lines().filter(|l| l.starts_with("@apx.string.")).collect();
+    assert_eq!(
+        constants,
+        [
+            r#"@apx.string.0 = private unnamed_addr constant [5 x i8] c"same\00""#,
+            r#"@apx.string.1 = private unnamed_addr constant [10 x i8] c"say \22hi\22\0A\00""#,
+        ]
+    );
+    assert!(ir.contains(r#"constant [9 x i8] c"%s %lld\0A\00""#) && ir.contains("%S { ptr @apx.string.0 }"), "{ir}");
+    // Known while compiling, so there is no call left.
+    let ir = llvm("text_known", r#"comptime fn same(s: str) -> str { return s; } fn f() { print(same("a")); }"#);
+    assert!(!ir.contains("call ptr @apx.same("), "{ir}");
+    // Only for text that a console could misread.
+    assert!(!ir.contains("call void @apx.os.utf8()"));
+    assert!(llvm("text_utf8", r#"fn main() { print("é"); }"#).contains("call void @apx.os.utf8()"));
+}
+
+#[test]
+fn text_around_gpu_loops() {
+    // The GPU's module gets neither the text nor the constant with some in it.
+    let src = r#"struct P { x: i64 } struct Unit { name: str, size: i64 }
+        comptime let NAME = "name"; comptime let UNIT = Unit { name: "unit", size: 3 };
+        fn show(u: &Unit) { print(u.name, u.size); }
+        fn main() {
+            let mut ps = soa[P; 1000]; let u = Unit { name: "local", size: 2 }; let mut t: i64 = 0;
+            print("before", NAME);
+            gpu for i in 0..ps.len { ps[i].x = i as i64 * u.size * UNIT.size; t += ps[i].x; }
+            show(&UNIT); show(&u); let r = &NAME; print("after", t, ps[999].x, *r);
+        }"#;
+    for output in on_gpu_and_cpu("text_gpu", src) {
+        assert_eq!(printed(&output), "before name\nunit 3\nlocal 2\nafter 2997000 5994 name\n");
+    }
+}
+
+#[test]
+fn errors_in_strings_point_at_the_exact_place() {
+    let output = apex("text_errors", "check", "fn main() {\n    print(\"a\\qb\", 1);\n    print(\"open);\n}\n", &[]);
+    let text = stderr(&output);
+    assert_eq!(output.status.code(), Some(1));
+    for expected in [
+        ":2:13\n  |\n2 |     print(\"a\\qb\", 1);\n  |             ^^\n",
+        ":3:11\n  |\n3 |     print(\"open);\n  |           ^^^^^^^\n",
+    ] {
+        assert!(text.contains(expected), "{text}");
+    }
+    assert_eq!(text.matches("error: ").count(), 2, "{text}");
+}
+
 #[test]
 fn print_writes_whole_lines() {
     let src = "fn main() { let n: usize = 3; print(n, true, 1 == 2, -0.5, 0.1 as f32); parallel for i in 0..500 { print(i, i); } }";

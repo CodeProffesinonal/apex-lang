@@ -1,3 +1,5 @@
+use std::rc::Rc;
+
 use crate::diagnostics::Span;
 
 #[derive(Debug)]
@@ -57,6 +59,7 @@ pub enum TypeKind<'src> {
     F32,
     F64,
     Bool,
+    Str,
     Struct(&'src str),
     /// `soa[T]`, or `soa[T; N]` when the length is part of the type
     Soa {
@@ -139,6 +142,8 @@ pub enum ExprKind<'src> {
     Int(u64),
     Float(f64),
     Bool(bool),
+    /// Without the quotes, and with escape sequences replaced.
+    StringLiteral(Rc<str>),
     Var(&'src str),
     Unary(UnaryOp, Box<Expr<'src>>),
     Binary(BinaryOp, Box<Expr<'src>>, Box<Expr<'src>>),

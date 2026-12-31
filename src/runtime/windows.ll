@@ -3,6 +3,9 @@
 
 declare ptr @__acrt_iob_func(i32)
 declare i32 @fprintf(ptr, ptr, ...)
+declare i32 @GetConsoleOutputCP()
+declare i32 @SetConsoleOutputCP(i32)
+declare i32 @atexit(ptr)
 declare void @Sleep(i32)
 declare i32 @WaitOnAddress(ptr, ptr, i64, i32)
 declare void @WakeByAddressAll(ptr)
@@ -20,6 +23,24 @@ declare ptr @GetProcAddress(ptr, ptr)
 define internal void @apx.os.complain(ptr %message, i64 %a, i64 %b) {
   %stderr = call ptr @__acrt_iob_func(i32 2)
   call i32 (ptr, ptr, ...) @fprintf(ptr %stderr, ptr %message, i64 %a, i64 %b)
+  ret void
+}
+
+@apx.os.code_page = internal global i32 0
+
+; Makes the console read what the program prints as UTF-8. The setting belongs to the console, not to the program, so
+; everything that is started there later would get it too.
+define internal void @apx.os.utf8() {
+  %old = call i32 @GetConsoleOutputCP()
+  store i32 %old, ptr @apx.os.code_page
+  %set = call i32 @SetConsoleOutputCP(i32 65001)
+  %later = call i32 @atexit(ptr @apx.os.old_code_page)
+  ret void
+}
+
+define internal void @apx.os.old_code_page() {
+  %old = load i32, ptr @apx.os.code_page
+  %set = call i32 @SetConsoleOutputCP(i32 %old)
   ret void
 }
 

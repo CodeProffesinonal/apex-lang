@@ -25,6 +25,8 @@ pub enum Base {
     F32,
     F64,
     Bool,
+    /// Text that never changes and lives as long as the program, so copies only copy its address.
+    Str,
     Struct(StructId),
     /// `len` is `None` only behind a borrow.
     Soa {
@@ -50,6 +52,7 @@ pub struct Ty {
 impl Ty {
     pub const BOOL: Ty = Ty::value(Base::Bool);
     pub const USIZE: Ty = Ty::value(Base::Usize);
+    pub const STR: Ty = Ty::value(Base::Str);
 
     pub const fn value(base: Base) -> Ty {
         Ty { base, by: By::Value }
@@ -69,6 +72,15 @@ impl Ty {
 
     pub fn is_scalar(self) -> bool {
         self.is_numeric() || self == Ty::BOOL
+    }
+
+    /// Whether this is a `str`, a struct with one somewhere inside, or a borrow of either.
+    pub fn holds_str(self, structs: &[StructDef]) -> bool {
+        match self.base {
+            Base::Str => true,
+            Base::Struct(id) => structs[id].fields.iter().any(|f| f.ty.holds_str(structs)),
+            _ => false,
+        }
     }
 }
 
@@ -201,7 +213,11 @@ impl TypedExpr {
             TypedExprKind::Binary(_, l, r) => expr(l) || expr(r),
             TypedExprKind::Math(_, args) | TypedExprKind::Print(args) => args.iter().any(expr),
             TypedExprKind::Struct(fields) => fields.iter().any(|(_, value)| expr(value)),
-            TypedExprKind::Int(_) | TypedExprKind::Float(_) | TypedExprKind::Bool(_) | TypedExprKind::Soa => false,
+            TypedExprKind::Int(_)
+            | TypedExprKind::Float(_)
+            | TypedExprKind::Bool(_)
+            | TypedExprKind::Str(_)
+            | TypedExprKind::Soa => false,
         }
     }
 }
@@ -235,6 +251,7 @@ pub enum TypedExprKind {
     Int(i128),
     Float(f64),
     Bool(bool),
+    Str(Rc<str>),
     Load(Place),
     /// Address of a place. The place's own type still has the `soa` length when `ty` has dropped it.
     Borrow(Place),
@@ -249,8 +266,7 @@ pub enum TypedExprKind {
     Call(FunctionId, Vec<TypedExpr>),
     /// Arguments and result all have the same type.
     Math(Math, Vec<TypedExpr>),
-    /// Built in: writes a number and a line break to stdout.
-    /// Numbers and `bool`s, on one line.
+    /// Built in: writes numbers, `bool`s and `str`s to stdout, on one line.
     Print(Vec<TypedExpr>),
     /// Every field once, in the order written.
     Struct(Vec<(usize, TypedExpr)>),
