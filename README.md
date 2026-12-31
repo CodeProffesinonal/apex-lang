@@ -277,3 +277,9 @@ Syntax errors are reported first. Types and borrows are only checked once there 
 
 `cargo test` runs the unit tests, and builds and runs real programs with Clang, including every example on this page. It
 needs a CPU with AVX and FMA. The compiler itself has no dependencies.
+
+## License
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+Apex is free to use, change and share under the [MIT License](LICENSE).
