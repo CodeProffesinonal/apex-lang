@@ -273,17 +273,22 @@ fn main() {
 }
 ```
 
-- The rules are those of `parallel for`. In addition, neither the loop nor the functions it calls can use `print`, create
-  a `soa`, call themselves, or use `sin`, `cos`, `exp`, `ln`, `pow` or `%` on floats.
-- **Without a usable GPU, the loop runs as a `parallel for`**, and with `gpu simd for` as a `parallel simd for`. That
-  also happens inside another `parallel for`, when the data does not fit on the card, or when the driver gives up on the
-  loop, as it can on Windows after a few seconds.
-- Every pass gives exactly the same result as on the CPU, down to the last bit. Only sums of floats can differ in the
-  last digits, because they are added up in another order.
+- The rules are those of `parallel for`, and everything else works as usual: `print`, a `soa` for each pass, all
+  built-in functions, and functions that call themselves.
+- **Data stays on the card between loops.** The compiler sees where the CPU uses a field, and it is only copied back
+  there. 2,000 short loops over a million elements took 0.3 seconds that way, and 3.8 seconds with copying for every
+  loop.
+- **Without a usable GPU, the loop runs as a `parallel for`**, and a `gpu simd for` as a `parallel simd for`. That also
+  happens inside another `parallel for`, and when a loop is too much for the card: too much data, or more than 256 KB of
+  `soa`s for each pass. A function that calls itself more than several hundred levels deep crashes the card's part of
+  the program, so that loop and all later ones run on the CPU.
+- If the card fails while it has the only copy of some data, the program stops with a message.
+- Every pass gives exactly the same result as on the CPU, down to the last bit, except that `sin`, `cos`, `exp`, `ln`
+  and `pow` can differ in the last digit. So can sums of floats, because they are added up in another order.
 - On the card, indexes are always checked, and a mistake ends the program with the usual message. When a `gpu simd for`
   runs on the CPU instead, they are not, as in every `simd for`.
-- Each loop copies everything it uses to the card, and the fields it writes back. One loop with many rounds inside is
-  much faster than many short loops.
+- Long loops are handed to the card in parts, because Windows resets a card that is busy for about two seconds. A single
+  pass should therefore stay well below that.
 
 ### `comptime`
 
@@ -355,7 +360,7 @@ Syntax errors are reported first. Types and borrows are only checked once there 
 ## Current limits
 
 - 64-bit x86 processors only. Tested on Windows 11, and on Debian 13 under WSL.
-- `gpu for` needs an NVIDIA card from 2016 or later, uses only the first one, and copies its data for every loop.
+- `gpu for` needs an NVIDIA card from 2016 or later, and uses only the first one. Tested with a GeForce RTX 5070.
 - No strings, modules, generics, enums or arrays other than `soa`. A `soa` has a fixed length and only holds structs of
   numbers and `bool`s.
 - `parallel for` can only write at the loop's own index, so filling a matrix row by row is not possible yet.

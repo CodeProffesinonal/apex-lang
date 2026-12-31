@@ -73,16 +73,6 @@ pub fn check<'src>(program: &Program<'src>) -> std::result::Result<TypedModule<'
             globals.report(err::<()>(span, format!("`{name}` cannot run inside a `simd for`: {why}")));
         }
     }
-    let on_gpu = settle(bodies.len(), |id, ok| {
-        !bodies[id].facts.not_on_gpu && bodies[id].facts.calls.iter().all(|&callee| ok[callee])
-    });
-    for &(callee, span) in bodies.iter().flat_map(|body| &body.facts.gpu_calls) {
-        if !on_gpu[callee] {
-            let name = bodies[callee].function.name;
-            let why = "it uses `print`, a `soa` of its own, `parallel for`, recursion, or math that GPUs do not have";
-            globals.report(err::<()>(span, format!("`{name}` cannot run on the GPU: {why}")));
-        }
-    }
     globals.stop_on_errors()?;
 
     let structs = globals.structs;
@@ -583,11 +573,8 @@ impl Lanes {
 struct Facts {
     /// Has a loop, a new `soa` or a `print`.
     not_vectorizable: bool,
-    /// Has something that `require_cpu` rejects.
-    not_on_gpu: bool,
     calls: Vec<FunctionId>,
     simd_calls: Vec<(FunctionId, Span)>,
-    gpu_calls: Vec<(FunctionId, Span)>,
 }
 
 struct Checker<'g, 'p, 'src> {
@@ -762,16 +749,6 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
         self.lanes.last().is_some_and(|lanes| lanes.simd)
     }
 
-    fn in_gpu(&self) -> bool {
-        self.lanes.iter().any(|lanes| lanes.gpu)
-    }
-
-    /// For what only works on the CPU. Fails inside a `gpu for`, and otherwise keeps this function out of one.
-    fn require_cpu(&mut self, what: &str, span: Span) -> Result<()> {
-        self.facts.not_on_gpu = true;
-        if self.in_gpu() { err(span, format!("{what} inside a `gpu for`")) } else { Ok(()) }
-    }
-
     fn forbidden_in_lanes(&self, kind: &StmtKind) -> Option<&'static str> {
         let lanes = self.lanes.last()?;
         match kind {
@@ -832,7 +809,6 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
                 return err(s.span, "`parallel for` and `gpu for` cannot run at compile time");
             }
             StmtKind::For { gpu, parallel, simd, var, iter, body } => {
-                self.facts.not_on_gpu |= *parallel;
                 self.for_stmt([*gpu, *parallel, *simd], *var, iter, body)?
             }
             StmtKind::Break | StmtKind::Continue if self.loop_depth == 0 => {
@@ -892,7 +868,6 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
             if self.in_simd() {
                 return err(value.span, "a `soa` cannot be created inside a `simd for`");
             }
-            self.require_cpu("a `soa` cannot be created", value.span)?;
             self.facts.not_vectorizable = true;
             TypedExpr { kind: TypedExprKind::Soa, ty: self.globals.soa(element, Some(len))?, span: value.span }
         } else {
@@ -929,9 +904,6 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
         self.require_unlocked(&left, target.span)?;
         if op.is_some() && !ty.is_numeric() {
             return err(target.span, format!("this operator needs a number, not {}", self.globals.show(ty)));
-        }
-        if op == Some(BinaryOp::Rem) && ty.is_float() {
-            self.require_cpu("`%` on floats is not available", target.span)?;
         }
         let value = self.expr_of(value, ty)?;
         self.access(left.owner, Access::Change, None, target.span)?;
@@ -1252,9 +1224,6 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
                 if !fine {
                     return err(e.span, format!("this operator does not work on {}", self.globals.show(ty)));
                 }
-                if *op == Rem && ty.is_float() {
-                    self.require_cpu("`%` on floats is not available", e.span)?;
-                }
                 (TypedExprKind::Binary(*op, Box::new(l), Box::new(r)), if compares { Ty::BOOL } else { ty })
             }
             ExprKind::Cast(x, target) => {
@@ -1276,7 +1245,6 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
                 if self.in_simd() {
                     return err(e.span, "`print` cannot run inside a `simd for`");
                 }
-                self.require_cpu("`print` cannot run", e.span)?;
                 if self.comptime {
                     return err(e.span, "`print` cannot run at compile time");
                 }
@@ -1452,10 +1420,6 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
         let others = args.iter().enumerate().filter(|(i, _)| *i != first);
         let mut operands = others.map(|(_, arg)| self.expr_of(arg, ty)).collect::<Result<Vec<_>>>()?;
         operands.insert(first, typed);
-        // shortcut: LLVM has no GPU version of these, write them in Apex when a program needs them there.
-        if matches!(function, Math::Sin | Math::Cos | Math::Exp | Math::Ln | Math::Pow) {
-            self.require_cpu(&format!("`{}` is not available", name.text), span)?;
-        }
         Ok(TypedExpr { kind: TypedExprKind::Math(function, operands), ty, span })
     }
 
@@ -1487,9 +1451,6 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
             self.facts.calls.push(id);
             if self.in_simd() {
                 self.facts.simd_calls.push((id, name.span));
-            }
-            if self.in_gpu() {
-                self.facts.gpu_calls.push((id, name.span));
             }
         }
         Ok(call)
@@ -1992,27 +1953,16 @@ mod tests {
         body_rejects("parallel for i in 0..n { gpu for j in 0..4 { } }", "inside another one", "gpu for j in 0..4 { }");
         rejects("comptime fn f() { gpu for i in 0..4 { } }", "cannot run at compile time", "gpu for i in 0..4 { }");
 
-        // What only the CPU can do.
-        body_rejects(&each("print(i);"), "`print` cannot run inside a `gpu for`", "print(i)");
-        body_rejects(&each("let own = soa[Particle; 4];"), "a `soa` cannot be created inside", "soa[Particle; 4]");
-        body_rejects(&each("ps[i].x = ro[i].x % 2.0;"), "`%` on floats is not available", "ro[i].x % 2.0");
-        body_rejects(&each("ps[i].x %= 2.0;"), "`%` on floats is not available", "ps[i].x");
-        for call in ["sin(f)", "cos(f)", "exp(f)", "ln(f)", "pow(f, f)"] {
-            body_rejects(&each(&format!("ps[i].x = {call};")), "is not available inside a `gpu for`", call);
-        }
-        for stmts in
-            ["print(1);", "sin(1.5);", "let s = soa[Particle; 4];", "1.5 % x;", "gpu for i in 0..4 { }", "g(x);"]
-        {
-            // Also through another function.
-            let src = format!(
-                "fn g(x: f64) {{ {stmts} }} fn h(x: f64) {{ g(x); }} fn f() {{ gpu for i in 0..4 {{ h(1.0); }} }}"
-            );
-            rejects(&src, "`h` cannot run on the GPU", "h");
-        }
+        // Everything else works there too.
         body_accepts(&each(
             "if i > 3 { continue; } let mut s: f32 = 0.0; for q in ro { s += half(q.x); } simd for q in ro { s += q.y; }
-             while s > 9.0 { s -= sqrt(s); } ps[i].x = s; total += s; a += i as i32 % 3;",
+             while s > 9.0 { s -= sqrt(s); } ps[i].x = sin(s) % 2.0; total += s; a += i as i32 % 3; print(s);
+             let mut own = soa[Particle; 4]; own[i % 4].x = s; all(&mut own);",
         ));
+        accepts(
+            "fn down(n: i32) { parallel for i in 0..4 { print(i); } if n > 0 { down(n - 1); } }
+             fn f() { gpu for i in 0..4 { down(3); } }",
+        );
         body_accepts("gpu simd for p in ps { p.x = fma(p.x, f, 1.0); total += p.x; }");
     }
 

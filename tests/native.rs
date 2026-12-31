@@ -738,6 +738,10 @@ fn command_line_errors() {
     assert_eq!(run("exit_code", "fn main() -> i32 { return 42; }"), 42);
 }
 
+fn has_gpu() -> bool {
+    Command::new("nvidia-smi").output().is_ok_and(|output| output.status.success())
+}
+
 #[test]
 fn gpu_loops_compute_exactly_what_the_cpu_does() {
     let src = "struct P { a: f32, b: f32, c: f64, d: f64, n: i32, m: i64, u: usize, on: bool }
@@ -824,8 +828,7 @@ fn gpu_loops_really_run_on_the_gpu() {
         String::from_utf8(output.stdout).unwrap().trim().parse::<f64>().unwrap()
     });
     assert!((gpu - 12.090146).abs() < 1e-5 && (cpu - 12.090146).abs() < 1e-3, "{gpu} {cpu}");
-    let has_gpu = Command::new("nvidia-smi").output().is_ok_and(|output| output.status.success());
-    assert_eq!(gpu != cpu, has_gpu, "{gpu} {cpu}");
+    assert_eq!(gpu != cpu, has_gpu(), "{gpu} {cpu}");
 }
 
 #[test]
@@ -848,7 +851,7 @@ fn errors_on_the_gpu_look_like_all_others() {
 }
 
 #[test]
-fn gpu_loops_only_copy_back_what_they_write() {
+fn gpu_loops_only_copy_what_they_have_to() {
     let ir = llvm(
         "gpu_ir",
         "struct P { x: f32, y: f32 } fn f(ps: &mut soa[P], qs: &soa[P]) { gpu for i in 0..ps.len { ps[i].y = qs[i].x; } }
@@ -861,7 +864,155 @@ fn gpu_loops_only_copy_back_what_they_write() {
             f.split(&field).nth(1).unwrap_or_else(|| panic!("{field}\n{f}")).chars().next().unwrap()
         })
         .collect();
-    assert_eq!(kinds, ['1', '3', '1', '1']);
-    assert!(ir.contains("@apx.gpu.code = private constant") && ir.contains(".entry apx_gpu_0("));
-    assert!(!llvm("no_gpu_ir", SAMPLE).contains("apx.gpu"));
+    // 1 to copy it in + 2 to copy it back + 4 because it can stay on the card
+    assert_eq!(kinds, ['5', '7', '5', '5']);
+    // Copying back changes memory that `qs` is only borrowed for.
+    assert!(!f.lines().next().unwrap().contains("readonly"), "{f}");
+    // The CPU uses the column in the branch and after the loop. In between, it stays on the card.
+    let ir = llvm(
+        "gpu_stay_ir",
+        "struct P { x: f32 } fn f(ps: &mut soa[P]) { gpu for p in ps { p.x += 1.0; } }
+         fn main() { let mut ps = soa[P; 9]; for i in 0..100 { f(&mut ps); if i == 50 { ps[1].x = 0.0; } } print(ps[0].x); }",
+    );
+    let main = function(&ir, "define void @apx.main(", "\n}");
+    let blocks: Vec<_> = main
+        .split(":\n")
+        .zip(main.split(":\n").skip(1))
+        .filter(|(_, code)| code.contains("@apx.gpu.host("))
+        .map(|(before, _)| before.lines().last().unwrap().trim_end_matches(char::is_numeric))
+        .collect();
+    assert_eq!(blocks, ["if.then.", "for.end."], "{main}");
+}
+
+#[test]
+fn gpu_math_agrees_with_the_c_library() {
+    let src = "struct V { x: f64, y: f64, sin: f64, cos: f64, exp: f64, ln: f64, pow: f64, rem: f64, s: f32, p: f32, r: f32 }
+        fn all(v: &mut V) {
+            v.sin = sin(v.x); v.cos = cos(v.x); v.exp = exp(v.x); v.ln = ln(v.x); v.pow = pow(v.x, v.y); v.rem = v.x % v.y;
+            v.s = sin(v.x as f32); v.p = pow(v.x as f32, v.y as f32); v.r = v.x as f32 % v.y as f32;
+        }
+        fn close(a: f64, b: f64, by: f64) -> bool {
+            return a != a && b != b || a == b && 1.0 / a == 1.0 / b || abs(a - b) <= abs(b) * by;
+        }
+        // The C library may turn a result below the smallest `f32` into zero.
+        fn close32(a: f32, b: f32) -> bool { return close(a as f64, b as f64, 1.3e-7) || abs(a as f64 - b as f64) < 1.5e-45; }
+        fn special(i: usize) -> f64 {
+            let inf = 1.0 / 0.0;
+            if i < 6 { return (i as f64 - 3.0) * 0.5; } if i == 6 { return inf; } if i == 7 { return -inf; }
+            if i == 8 { return inf - inf; } if i == 9 { return -0.0; } if i == 10 { return 1e300; } if i == 11 { return -1e22; }
+            if i == 12 { return 5e-324; } if i == 13 { return 9007199254740993.0; } if i == 14 { return 3.0; } return -7.0;
+        }
+        fn main() {
+            let mut a = soa[V; 20000]; let mut wrong = 0;
+            for i in 0..a.len {
+                if i < 256 { a[i].x = special(i / 16); a[i].y = special(i % 16); continue; }
+                a[i].x = (i as f64 - 9000.0) * 0.0371; a[i].y = (i * 7919 % 1000) as f64 * 0.021 - 7.3;
+                if i % 3 == 0 { a[i].x = abs(a[i].x); } if i % 5 == 0 { a[i].x *= 1e7; } if i % 7 == 0 { a[i].x *= 1e200; }
+            }
+            let mut b = soa[V; 20000]; for i in 0..b.len { b[i] = a[i]; }
+            gpu for i in 0..a.len { let mut v = a[i]; all(&mut v); a[i] = v; }
+            for i in 0..b.len {
+                let mut v = b[i]; all(&mut v); let w = a[i];
+                if !close(w.sin, v.sin, 1e-15) || !close(w.cos, v.cos, 1e-15) || !close(w.exp, v.exp, 1e-15) { wrong += 1; }
+                if !close(w.ln, v.ln, 1e-15) || !close(w.pow, v.pow, 1e-15) || !close(w.rem, v.rem, 0.0) { wrong += 1; }
+                if !close32(w.s, v.s) || !close32(w.p, v.p) { wrong += 1; }
+                if !close(w.r as f64, v.r as f64, 0.0) { wrong += 1; }
+            }
+            print(wrong);
+        }";
+    for output in on_gpu_and_cpu("gpu_math_c", src) {
+        assert_eq!((stderr(&output), String::from_utf8_lossy(&output.stdout).trim()), (String::new(), "0"));
+    }
+}
+
+#[test]
+fn gpu_loops_print_and_use_memory_and_recursion() {
+    // 100000 lines are more than the first buffer can hold, so the loop runs twice, but only counts once.
+    let src = "struct P { x: i64, y: f64 }
+        fn walk(n: i64) -> i64 { if n <= 0 { return 7; } let r = walk(n - 1); return (r * 31 + n) ^ (r >> 3); }
+        fn sum(ps: &soa[P]) -> i64 { let mut t: i64 = 0; parallel for p in ps { t += p.x; } return t; }
+        fn main() {
+            let mut ps = soa[P; 100000];
+            for k in 0..2 {
+                let mut n = 0;
+                gpu for i in 0..ps.len {
+                    let mut own = soa[P; 8];
+                    for j in 0..8 { own[j].x = (i * j) as i64; if i % 8 == 3 && j == 3 { continue; } own[j].y = 0.5; }
+                    ps[i].x += sum(&own) + walk(i as i64 % 90);
+                    ps[i].y += own[i % 8].y;
+                    print(i, ps[i].x, ps[i].y, i % 2 == 0, -1);
+                    n += 1;
+                }
+                print(n, k);
+                // Has nothing to print, so it must not print the lines of the last loop again.
+                gpu for p in &mut ps { p.x += 1; }
+            }
+            // So many passes that the GPU gets them in more than two parts. Each has to run once.
+            let mut many = soa[P; 3000000]; gpu for i in 0..many.len { many[i].x += i as i64; }
+            let mut wrong = 0; for i in 0..many.len { if many[i].x != i as i64 { wrong += 1; } } print(wrong);
+            // Too large for a GPU, so the CPU does this one.
+            gpu for i in 0..100 { let mut own = soa[P; 100000]; own[i].x = 5; ps[i].x += sum(&own); }
+            // Shows that the GPU still works, see `gpu_loops_really_run_on_the_gpu`.
+            let mut s: f32 = 0.0; gpu for i in 0..100000 { s += 1.0 / (i + 1) as f32; } print(s as f64);
+            // Too deep: this crashes the program on the GPU, but not on the CPU.
+            gpu for i in 0..100 { ps[i].x += walk(20000 + i as i64); }
+            let mut t: i64 = 0; for p in &ps { t = t * 3 + p.x; } print(t);
+        }";
+    let [gpu, cpu] = on_gpu_and_cpu("gpu_all", src).map(|output| {
+        assert!(output.status.success() && stderr(&output).is_empty(), "{}", stderr(&output));
+        let text = String::from_utf8(output.stdout).unwrap();
+        let (sum, mut lines): (Vec<_>, Vec<_>) = text.lines().map(String::from).partition(|l| l.starts_with("12.09"));
+        lines.sort();
+        (sum, lines)
+    });
+    assert_eq!((gpu.0.len(), gpu.1.len()), (1, 200004));
+    assert!(gpu.1 == cpu.1, "{:?}", gpu.1.iter().zip(&cpu.1).find(|(gpu, cpu)| gpu != cpu));
+    assert_eq!(gpu.0 != cpu.0, has_gpu(), "{:?} {:?}", gpu.0, cpu.0);
+}
+
+#[test]
+fn the_cpu_and_the_gpu_see_what_the_other_one_writes() {
+    let src = "struct P { x: i64, y: i64, on: bool }
+        struct S { a: i64, b: bool }
+        fn add(ps: &mut soa[P], by: i64) { gpu for p in ps { p.x += by; } }
+        fn sum(ps: &soa[P]) -> i64 { let mut t: i64 = 0; gpu for p in ps { t += p.x; } return t; }
+        fn cpu_sum(ps: &soa[P]) -> i64 { let mut t: i64 = 0; for p in ps { t += p.x; } return t; }
+        fn set(x: &mut i64, to: i64) { *x = to; }
+        fn cpu_add(ps: &mut soa[P], by: i64) { for p in ps { p.x += by; } }
+        fn mixed(ps: &mut soa[P]) -> i64 { add(ps, 1); return ps[0].x * 1000 + sum(ps); }
+        fn early(ps: &mut soa[P], stop: bool) -> i64 {
+            add(ps, 1); if stop { return ps[1].x; } let own = soa[P; 10]; return cpu_sum(ps) + sum(&own);
+        }
+        fn copy_all(to: &mut soa[P], from: &soa[P]) { gpu for i in 0..to.len { to[i] = from[i]; } }
+        fn main() {
+            let mut ps = soa[P; 100]; let mut qs = soa[P; 100];
+            add(&mut ps, 5); ps[3].x = 100; add(&mut ps, 1); print(ps[3].x, ps[4].x);
+            if true { let r = &mut ps[4].x; *r += 1; } print(sum(&ps));
+            add(&mut ps, 1); set(&mut ps[5].x, 0); print(sum(&ps), cpu_sum(&ps));
+            print(mixed(&mut ps), early(&mut ps, true), early(&mut ps, false));
+            add(&mut ps, 1); parallel for p in &mut ps { p.x *= 2; p.y = p.x; } print(sum(&ps));
+            add(&mut ps, 1); let mut t: i64 = 0; parallel for i in 0..100 { t += ps[i].x; } print(t, sum(&ps));
+            add(&mut ps, 1); let mut u: i64 = 0; simd for p in &ps { u += p.x; } print(u);
+            let mut n = 0; while ps[0].x < 60 { add(&mut ps, 7); n += 1; } print(n, ps[0].x);
+            for i in ps[1].x..ps[1].x + 3 { add(&mut ps, 1); print(i, ps[1].x); }
+            copy_all(&mut qs, &ps); add(&mut ps, 1); print(cpu_sum(&qs), cpu_sum(&ps), qs[7].y);
+            ps[9] = P { x: 1, y: 2, on: true }; copy_all(&mut qs, &ps);
+            let whole = qs[9]; print(whole.x, whole.y, whole.on, qs[8].on);
+            for k in 0..5 { let mut own = soa[P; 50]; add(&mut own, k as i64); own[0].x += 1; print(sum(&own)); }
+            let mut a: i64 = 0; for k in 0..3 { add(&mut ps, 1); if k == 1 { ps[2].x = 0; } a += ps[2].x; } print(a);
+            let mut deep: i64 = 0;
+            parallel for i in 0..8 {
+                let mut own = soa[P; 20]; add(&mut own, i as i64); deep += sum(&own) + own[1].x + ps[0].x;
+            }
+            print(deep);
+            let s = S { a: ps[0].x, b: ps[0].on || sum(&ps) > 0 }; print(s.a, s.b, min(ps[0].x, sum(&ps)));
+            if sum(&ps) > 0 && ps[0].x > 0 { add(&mut ps, 1); } else { ps[0].x = 0; } print(ps[0].x);
+            if true { let view = &ps; print(view[0].x, sum(view)); }
+            add(&mut ps, 1); cpu_add(&mut ps, 10); print(sum(&ps));
+        }";
+    let expected = apex("gpu_shared_plain", "run", &src.replace("gpu for", "for"), &[]);
+    for output in on_gpu_and_cpu("gpu_shared", src) {
+        assert_eq!((stderr(&output), output.stdout == expected.stdout), (String::new(), true), "{output:?}");
+    }
+    assert_eq!(expected.stdout.iter().filter(|&&b| b == b'\n').count(), 24);
 }

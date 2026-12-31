@@ -172,6 +172,49 @@ pub enum TypedStmt {
     Continue,
 }
 
+impl TypedStmt {
+    /// Whether this can start a `gpu for`, by itself or in one of the functions marked in `starters`.
+    pub fn starts_gpu(&self, starters: &[bool]) -> bool {
+        let expr = |e: &TypedExpr| e.starts_gpu(starters);
+        let any = |stmts: &[TypedStmt]| stmts.iter().any(|s| s.starts_gpu(starters));
+        match self {
+            TypedStmt::Let { value, .. } | TypedStmt::Expr(value) => expr(value),
+            TypedStmt::Assign { target, value, .. } => expr(value) || target.starts_gpu(starters),
+            TypedStmt::Return(value) => value.as_ref().is_some_and(expr),
+            TypedStmt::If { cond, then, otherwise } => expr(cond) || any(then) || any(otherwise),
+            TypedStmt::While { cond, body } => expr(cond) || any(body),
+            TypedStmt::For { start, end, body, gpu, .. } => *gpu || expr(start) || expr(end) || any(body),
+            TypedStmt::Break | TypedStmt::Continue => false,
+        }
+    }
+}
+
+impl TypedExpr {
+    fn starts_gpu(&self, starters: &[bool]) -> bool {
+        let expr = |e: &TypedExpr| e.starts_gpu(starters);
+        match &self.kind {
+            TypedExprKind::Call(id, args) => starters[*id] || args.iter().any(expr),
+            TypedExprKind::Load(place) | TypedExprKind::Borrow(place) | TypedExprKind::SoaLen(place) => {
+                place.starts_gpu(starters)
+            }
+            TypedExprKind::Unary(_, x) | TypedExprKind::Cast(x) | TypedExprKind::FieldOf(x, _) => expr(x),
+            TypedExprKind::Binary(_, l, r) => expr(l) || expr(r),
+            TypedExprKind::Math(_, args) | TypedExprKind::Print(args) => args.iter().any(expr),
+            TypedExprKind::Struct(fields) => fields.iter().any(|(_, value)| expr(value)),
+            TypedExprKind::Int(_) | TypedExprKind::Float(_) | TypedExprKind::Bool(_) | TypedExprKind::Soa => false,
+        }
+    }
+}
+
+impl Place {
+    fn starts_gpu(&self, starters: &[bool]) -> bool {
+        self.path.iter().any(|step| match step {
+            Step::Element(index) | Step::Column { index, .. } => index.starts_gpu(starters),
+            Step::Deref | Step::Field(_) => false,
+        })
+    }
+}
+
 /// A scalar combined across vector lanes or threads. `op` is `Add` (also for `-=`) or `Mul`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Reduction {

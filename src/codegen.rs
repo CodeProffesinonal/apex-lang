@@ -13,9 +13,10 @@
 //! `PARALLEL_RUNTIME`.
 //!
 //! A `gpu for` is written twice: as a `parallel for`, and as a kernel in a second module that `main.rs` has clang turn
-//! into PTX. While the program runs, `runtime/gpu.ll` decides which of the two is used.
+//! into PTX. While the program runs, `runtime/gpu.ll` decides which of the two is used. It also leaves columns on the
+//! card. Functions that can start such a loop therefore call `apx.gpu.host` before they use one, see `Writer::touch`.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write;
 
 use crate::ast::{BinaryOp, UnaryOp};
@@ -343,8 +344,11 @@ define internal { i64, i64 } @apx.rt.chunk(i64 %len, i64 %chunk, i64 %chunks) al
 /// GPUs full, and the results of a reduction small.
 const GPU_THREADS: usize = 1 << 20;
 
+/// Most bytes for `soa`s that the GPU's functions create, all together. A thread cannot have more than 512 KiB.
+const GPU_LOCAL_BYTES: u64 = 256 << 10;
+
 /// The functions of the NVIDIA driver that `runtime/gpu.ll` uses. The numbers belong to the names, for versions.
-const CUDA: [&str; 13] = [
+const CUDA: [&str; 14] = [
     "cuInit",
     "cuDeviceGet",
     "cuDevicePrimaryCtxRetain",
@@ -358,6 +362,7 @@ const CUDA: [&str; 13] = [
     "cuMemcpyDtoH_v2",
     "cuLaunchKernel",
     "cuCtxSynchronize",
+    "cuCtxSetLimit",
 ];
 
 const METADATA: &str = r#"
@@ -382,6 +387,15 @@ impl Code {
 /// `path` and `src` are only used for the locations in runtime error messages.
 pub fn generate(module: &TypedModule, path: &str, src: &str) -> Code {
     let mut output = Output::new(path, src, false);
+    let functions = &module.functions;
+    output.starters = vec![false; functions.len()];
+    loop {
+        let next: Vec<_> = functions.iter().map(|f| f.body.iter().any(|s| s.starts_gpu(&output.starters))).collect();
+        if next == output.starters {
+            break;
+        }
+        output.starters = next;
+    }
     // A function that returns a `soa` only ever runs inside the compiler.
     for f in module.functions.iter().filter(|f| !matches!(f.ret.base, Base::Soa { .. })) {
         Writer::new(module, f, &mut output).function();
@@ -389,10 +403,13 @@ pub fn generate(module: &TypedModule, path: &str, src: &str) -> Code {
     let mut gpu = output.gpu.take();
     if let Some(gpu) = &mut gpu {
         // What the loops call, and what that calls. Before `gpu_tables`, which needs all error messages.
-        let mut done = BTreeSet::new();
-        while let Some(id) = gpu.called.pop() {
-            if done.insert(id) {
+        let mut called: Vec<_> = gpu.kernels.iter().flat_map(|kernel| kernel.calls.clone()).collect();
+        while let Some(id) = called.pop() {
+            if !gpu.called.contains_key(&id) {
                 Writer::new(module, &module.functions[id], gpu).function();
+                let needs = std::mem::take(&mut gpu.needs);
+                called.extend(&needs.calls);
+                gpu.called.insert(id, needs);
             }
         }
     }
@@ -438,7 +455,7 @@ fn declarations(module: &TypedModule, out: &mut String) {
 fn device_module(module: &TypedModule, gpu: &Output) -> String {
     let mut out = String::new();
     declarations(module, &mut out);
-    out + include_str!("runtime/device.ll") + &gpu.functions
+    out + include_str!("runtime/device.ll") + include_str!("runtime/math.ll") + &gpu.functions
 }
 
 /// What `runtime/gpu.ll` leaves open: the driver's functions, the error messages, and adding up reductions.
@@ -458,6 +475,27 @@ fn gpu_tables(gpu: &Output, out: &mut String) {
     *out += &gpu.texts;
     let messages: Vec<_> = (0..gpu.next_text).map(|i| format!("ptr @apx.gpu.text.{i}")).collect();
     writeln!(out, "@apx.gpu.messages = private constant [{} x ptr] [{}]", messages.len(), messages.join(", ")).unwrap();
+    let printers: Vec<_> = (0..gpu.next_printer).map(|i| format!("ptr @apx.gpu.printer.{i}")).collect();
+    writeln!(out, "@apx.gpu.printers = private constant [{} x ptr] [{}]", printers.len(), printers.join(", ")).unwrap();
+    *out += &gpu.printers;
+
+    let reachable = |start: &Needs| {
+        let (mut found, mut left) = (BTreeSet::new(), start.calls.clone());
+        while let Some(id) = left.pop() {
+            if found.insert(id) {
+                left.extend(&gpu.called[&id].calls);
+            }
+        }
+        found
+    };
+    let recursive: BTreeSet<_> =
+        gpu.called.iter().filter(|(id, f)| reachable(f).contains(id)).map(|(id, _)| *id).collect();
+    writeln!(out, "@apx.gpu.recursive = private constant i1 {}", !recursive.is_empty()).unwrap();
+    for (i, kernel) in gpu.kernels.iter().enumerate() {
+        let careful =
+            kernel.careful || reachable(kernel).iter().any(|id| gpu.called[id].careful || recursive.contains(id));
+        writeln!(out, "@apx.gpu.careful.{i} = private constant i1 {careful}").unwrap();
+    }
     for (ty, float) in [("i32", ""), ("i64", ""), ("float", "f"), ("double", "f")] {
         for (op, neutral) in [("add", ["0", "-0.0"]), ("mul", ["1", "1.0"])] {
             let neutral = neutral[float.len()];
@@ -562,6 +600,8 @@ fn math_declarations() -> String {
             writeln!(out, "declare {ty} @llvm.{name}.{bits}({ty}, {ty})").unwrap();
         }
         writeln!(out, "declare {ty} @llvm.fma.{bits}({ty}, {ty}, {ty})").unwrap();
+        writeln!(out, "declare {ty} @llvm.rint.{bits}({ty})").unwrap();
+        writeln!(out, "declare {ty} @llvm.copysign.{bits}({ty}, {ty})").unwrap();
         for (kind, int) in [("si", "i32"), ("si", "i64"), ("ui", "i64")] {
             writeln!(out, "declare {int} @llvm.fpto{kind}.sat.{int}.{bits}({ty})").unwrap();
         }
@@ -646,14 +686,31 @@ fn align(module: &TypedModule, ty: Ty) -> u64 {
     }
 }
 
+/// About a function or loop on the GPU.
+#[derive(Default)]
+struct Needs {
+    calls: Vec<FunctionId>,
+    /// Has a `print` or a `soa` of its own, so the loop may have to run a second time.
+    careful: bool,
+}
+
 /// What all functions of a module add to.
 struct Output<'m> {
     /// This is the module for the GPU.
     device: bool,
     /// Belongs to the module for the CPU, once there is a `gpu for`.
     gpu: Option<Box<Output<'m>>>,
-    /// Functions that the GPU needs a version of. May contain duplicates.
-    called: Vec<FunctionId>,
+    /// Which functions can start a `gpu for`.
+    starters: Vec<bool>,
+    /// For the GPU: about the function being written, about the finished functions, and about the loops.
+    needs: Needs,
+    called: HashMap<FunctionId, Needs>,
+    kernels: Vec<Needs>,
+    /// Bytes for `soa`s so far.
+    local_bytes: u64,
+    /// Functions for the CPU that print what a `print` on the GPU has left behind.
+    printers: String,
+    next_printer: usize,
     path: &'m str,
     src: &'m str,
     /// Messages and formats for `printf`, as global constants.
@@ -671,7 +728,13 @@ impl<'m> Output<'m> {
         Output {
             device,
             gpu: None,
-            called: Vec::new(),
+            starters: Vec::new(),
+            needs: Needs::default(),
+            called: HashMap::new(),
+            kernels: Vec::new(),
+            local_bytes: 0,
+            printers: String::new(),
+            next_printer: 0,
             path,
             src,
             texts: String::new(),
@@ -739,6 +802,10 @@ struct Writer<'w, 'm> {
     in_simd: bool,
     /// Columns that this function assigns to, by local and field.
     written: BTreeSet<(LocalId, usize)>,
+    /// This function can start a `gpu for`, so columns may be on the card.
+    tracked: bool,
+    /// Columns that the current statement uses, and whether it changes them. `None` if it may start a `gpu for`.
+    touched: Option<BTreeMap<String, bool>>,
 }
 
 impl<'w, 'm> Writer<'w, 'm> {
@@ -758,6 +825,8 @@ impl<'w, 'm> Writer<'w, 'm> {
             jumps: Vec::new(),
             in_simd: false,
             written: BTreeSet::new(),
+            tracked: false,
+            touched: None,
         }
     }
 
@@ -827,10 +896,13 @@ impl<'w, 'm> Writer<'w, 'm> {
 
     fn function(mut self) {
         let f = self.function;
+        let id = self.module.functions.iter().position(|other| std::ptr::eq(f, other)).expect("part of the module");
+        self.tracked = !self.output.device && self.output.starters[id];
         let mut params = Vec::new();
         for (id, param) in f.params.iter().enumerate() {
             let noalias = if param.noalias { " noalias" } else { "" };
-            let readonly = if param.readonly { " readonly" } else { "" };
+            // `apx.gpu.host` writes to columns that the program itself only reads.
+            let readonly = if param.readonly && !self.tracked { " readonly" } else { "" };
             params.extend(self.param(id, &format!("{noalias}{readonly}")));
         }
         self.stmts(&f.body);
@@ -925,7 +997,7 @@ impl<'w, 'm> Writer<'w, 'm> {
             if self.terminated {
                 break;
             }
-            self.stmt(s);
+            self.synced_stmt(s);
         }
         if !self.terminated {
             self.free_down_to(self.owned.len() - 1);
@@ -936,7 +1008,53 @@ impl<'w, 'm> Writer<'w, 'm> {
     /// Frees the buffers of every block deeper than `depth`, for the path being written.
     fn free_down_to(&mut self, depth: usize) {
         for buffer in self.owned[depth..].concat().iter().rev() {
+            if self.tracked {
+                self.line(&format!("call void @apx.gpu.forget(ptr {buffer})"));
+            }
             self.line(&format!("call void @apx.rt.free(ptr {buffer})"));
+        }
+    }
+
+    /// A statement without any `gpu for` copies what it needs from the card once, before it starts. So this costs
+    /// nothing inside of loops.
+    fn synced_stmt(&mut self, s: &TypedStmt) {
+        // An `if` may not need anything at all, so its branches do this for themselves.
+        let on_its_own = |s: &TypedStmt| !matches!(s, TypedStmt::If { .. }) && !s.starts_gpu(&self.output.starters);
+        if !self.tracked || self.touched.is_some() || !on_its_own(s) {
+            return self.stmt(s);
+        }
+        let known: BTreeSet<_> = self
+            .slots
+            .values()
+            .filter_map(|slot| match slot {
+                Slot::Columns { columns, .. } => Some(columns.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let before = std::mem::take(&mut self.out);
+        self.touched = Some(BTreeMap::new());
+        self.stmt(s);
+        let code = std::mem::replace(&mut self.out, before);
+        for (column, write) in self.touched.take().expect("only taken here") {
+            // The others are created by this statement itself.
+            if known.contains(&column) {
+                self.touch(&column, write);
+            }
+        }
+        self.out += &code;
+    }
+
+    /// The CPU is about to use a column, and to change it if `write` is set. The borrow checker makes sure that this is
+    /// also enough for borrows: no `gpu for` can write to a `soa` while there is another borrow of any part of it.
+    fn touch(&mut self, column: &str, write: bool) {
+        // Constants never change.
+        if !self.tracked || column.starts_with('@') {
+            return;
+        }
+        match &mut self.touched {
+            Some(touched) => *touched.entry(column.into()).or_default() |= write,
+            None => self.line(&format!("call void @apx.gpu.host(ptr {column}, i1 {write})")),
         }
     }
 
@@ -988,9 +1106,9 @@ impl<'w, 'm> Writer<'w, 'm> {
             }
             TypedStmt::For { index, start, end, body, simd, reductions, parallel, gpu } => {
                 let range = [self.expr(start), self.expr(end)];
-                // Every pass on a GPU is a thread of its own, so there are no vectors to fill.
-                let simd = &(*simd && !self.output.device);
                 match parallel {
+                    // Inside of another one, where every thread is busy already.
+                    _ if self.output.device => self.counted_loop(*index, &range, None, |w| w.stmts(body)),
                     Some(captures) if *gpu => self.gpu_loop(*index, &range, body, *simd, reductions, captures),
                     Some(captures) => self.parallel_loop(*index, &range, body, *simd, reductions, captures),
                     None if *simd => self.simd_loop(*index, &range, body, reductions),
@@ -1009,6 +1127,24 @@ impl<'w, 'm> Writer<'w, 'm> {
 
     fn let_stmt(&mut self, local: LocalId, value: &TypedExpr) {
         match (&value.kind, value.ty) {
+            (TypedExprKind::Soa, Ty { base: Base::Soa { element, len: Some(n) }, .. }) if self.output.device => {
+                let (columns, _) = self.column_names(local, element);
+                let sizes: Vec<_> =
+                    (0..columns.len()).map(|field| align(self.module, self.field_type(element, field))).collect();
+                self.output.needs.careful = true;
+                let bytes = n.saturating_mul(sizes.iter().sum());
+                self.output.local_bytes = self.output.local_bytes.saturating_add(bytes);
+                let fits = self.output.local_bytes <= GPU_LOCAL_BYTES;
+                if !fits {
+                    self.line("call void @apx.rt.give_up()");
+                }
+                for (column, size) in columns.iter().zip(sizes) {
+                    let bytes = if fits { n * size } else { 0 };
+                    self.alloca(column, &format!("[{bytes} x i8]"), 64);
+                    self.line(&format!("call void @llvm.memset.p0.i64(ptr {column}, i8 0, i64 {bytes}, i1 false)"));
+                }
+                self.slots.insert(local, Slot::Columns { columns, len: n.to_string() });
+            }
             // shortcut: always on the heap, use the stack for small fixed sizes if allocation shows up in a profile.
             (TypedExprKind::Soa, Ty { base: Base::Soa { element, len: Some(n) }, .. }) => {
                 let (columns, _) = self.column_names(local, element);
@@ -1059,6 +1195,7 @@ impl<'w, 'm> Writer<'w, 'm> {
         }
         if let Some(Step::Element(index)) = target.path.last() {
             let (columns, index) = self.element(target, index);
+            columns.iter().for_each(|column| self.touch(column, true));
             self.written.extend((0..columns.len()).map(|field| (target.root, field)));
             let Base::Struct(id) = target.ty.base else { unreachable!() };
             for (field, column) in columns.iter().enumerate() {
@@ -1075,7 +1212,7 @@ impl<'w, 'm> Writer<'w, 'm> {
             }
             return;
         }
-        let address = self.address(target);
+        let address = self.address(target, true);
         let new = match op {
             None => new,
             Some(op) => {
@@ -1262,6 +1399,7 @@ impl<'w, 'm> Writer<'w, 'm> {
             chunk.store(&at, ty, &value);
         }
         chunk.line("ret void");
+        let written = std::mem::take(&mut chunk.written);
         // Kept as a function, because `noalias` says the most on its parameters.
         chunk.finish(&format!(
             "; parallel for in {}\ndefine internal void {name}({}) noinline",
@@ -1284,6 +1422,13 @@ impl<'w, 'm> Writer<'w, 'm> {
         entry.line("ret void");
         entry.finish(&format!("define internal void {name}.entry(ptr %context, i64 %chunk)"));
 
+        for &id in &captures {
+            if let Slot::Columns { columns, .. } = self.slot(id) {
+                for (field, column) in columns.iter().enumerate() {
+                    self.touch(column, written.contains(&(id, field)));
+                }
+            }
+        }
         for (i, (ty, value)) in passed.iter().enumerate() {
             let at = self.value(&format!("getelementptr inbounds {context_type}, ptr {context}, i32 0, i32 {i}"));
             self.line(&format!("store {ty} {value}, ptr {at}"));
@@ -1319,7 +1464,8 @@ impl<'w, 'm> Writer<'w, 'm> {
         // Numbers are arguments of the kernel. Everything else is copied, and the kernel gets the address of the copy.
         let index_ty = f.locals[index].ty;
         let (first, passes) = self.passes(index_ty, [&range[0], &range[1]]);
-        let (mut items, mut args) = (Vec::new(), Vec::new());
+        // `apx.gpu.run` fills in the first one.
+        let (mut items, mut args) = (Vec::new(), vec![Ok(("ptr".to_string(), "null".to_string()))]);
         let copied = |items: &mut Vec<[String; 3]>, args: &mut Vec<_>, host: String, size: String, kind: usize| {
             items.push([host, size, kind.to_string()]);
             args.push(Err(items.len() - 1));
@@ -1332,7 +1478,7 @@ impl<'w, 'm> Writer<'w, 'm> {
                     for (field, column) in columns.into_iter().enumerate() {
                         let size = align(self.module, self.field_type(element, field));
                         let size = self.value(&format!("mul i64 {len}, {size}"));
-                        copied(&mut items, &mut args, column, size, if written.contains(&(id, field)) { 3 } else { 1 });
+                        copied(&mut items, &mut args, column, size, if written.contains(&(id, field)) { 7 } else { 5 });
                     }
                     args.push(Ok(("i64".to_string(), len)));
                 }
@@ -1383,8 +1529,9 @@ impl<'w, 'm> Writer<'w, 'm> {
             let at = self.value(&format!("getelementptr inbounds ptr, ptr {args_at}, i64 {i}"));
             self.line(&format!("store ptr {address}, ptr {at}"));
         }
+        let careful = self.value(&format!("load i1, ptr @apx.gpu.careful.{id}"));
         let ran = self.value(&format!(
-            "call i1 @apx.gpu.run(ptr @apx.gpu.name.{id}, ptr {items_at}, i64 {}, ptr {args_at}, i64 {threads})",
+            "call i1 @apx.gpu.run(ptr @apx.gpu.name.{id}, ptr {items_at}, i64 {}, ptr {args_at}, i64 {threads}, i1 {careful})",
             items.len()
         ));
         let [done, instead, end] = ["gpu.done", "gpu.instead", "gpu.end"].map(|name| self.new_label(name));
@@ -1423,7 +1570,7 @@ impl<'w, 'm> Writer<'w, 'm> {
         device.next_parallel += 1;
 
         let mut kernel = Writer::new(self.module, f, device);
-        let mut params = Vec::new();
+        let mut params = vec!["i64 %thread.first".to_string()];
         for &id in used {
             let ty = f.locals[id].ty;
             if ty.by == By::Value && !matches!(ty.base, Base::Soa { .. }) && !ty.is_numeric() {
@@ -1444,6 +1591,7 @@ impl<'w, 'm> Writer<'w, 'm> {
         // Threads come in blocks of 256, so the last ones may have nothing to do.
         let i64_ty = Ty::value(Base::I64);
         let thread = kernel.value("call i64 @apx.rt.thread()");
+        let thread = kernel.value(&format!("add i64 %thread.first, {thread}"));
         let any = kernel.value(&format!("icmp ult i64 {thread}, %range.passes"));
         kernel.alloca("%pass.at", "i64", 8);
         kernel.store("%pass.at", i64_ty, &thread);
@@ -1476,6 +1624,8 @@ impl<'w, 'm> Writer<'w, 'm> {
         let written = std::mem::take(&mut kernel.written);
         // PTX allows no dots in names.
         kernel.finish(&format!("; gpu for in {}\ndefine ptx_kernel void @apx_gpu_{id}({})", f.name, params.join(", ")));
+        let needs = std::mem::take(&mut device.needs);
+        device.kernels.push(needs);
         self.output.texts += &text_constant(&format!("@apx.gpu.name.{id}"), &format!("apx_gpu_{id}"));
         (id, written)
     }
@@ -1543,10 +1693,11 @@ impl<'w, 'm> Writer<'w, 'm> {
         (columns, at)
     }
 
-    /// Address of anything but a whole `soa` or `soa` element.
-    fn address(&mut self, place: &Place) -> String {
+    /// Address of anything but a whole `soa` or `soa` element. `write`: it may be used to change the value.
+    fn address(&mut self, place: &Place, write: bool) -> String {
         if let Some(Step::Column { field, index }) = place.path.last() {
             let (columns, at) = self.element(place, index);
+            self.touch(&columns[*field], write);
             let ty = self.memory_type(place.ty);
             return self.value(&format!("getelementptr inbounds {ty}, ptr {}, i64 {at}", columns[*field]));
         }
@@ -1574,6 +1725,7 @@ impl<'w, 'm> Writer<'w, 'm> {
             TypedExprKind::Load(place) => match (place.path.last(), place.ty.base) {
                 (Some(Step::Element(index)), Base::Struct(id)) => {
                     let (columns, index) = self.element(place, index);
+                    columns.iter().for_each(|column| self.touch(column, false));
                     let name = self.value_type(place.ty);
                     let mut whole = "poison".to_string();
                     for (field, column) in columns.iter().enumerate() {
@@ -1586,11 +1738,11 @@ impl<'w, 'm> Writer<'w, 'm> {
                     whole
                 }
                 _ => {
-                    let address = self.address(place);
+                    let address = self.address(place, false);
                     self.load(&address, place.ty)
                 }
             },
-            TypedExprKind::Borrow(place) => self.address(place),
+            TypedExprKind::Borrow(place) => self.address(place, e.ty.by == By::Mut),
             TypedExprKind::SoaLen(place) => self.columns(place).1,
             TypedExprKind::Soa => unreachable!("only appears in a `let`"),
             TypedExprKind::Unary(op, x) => {
@@ -1628,6 +1780,11 @@ impl<'w, 'm> Writer<'w, 'm> {
             TypedExprKind::Call(id, args) => self.call(*id, args),
             TypedExprKind::Math(function, args) => {
                 let ty = self.value_type(e.ty);
+                if self.output.device && matches!(function, Math::Sin | Math::Cos | Math::Exp | Math::Ln | Math::Pow) {
+                    let args: Vec<_> = args.iter().map(|arg| self.expr(arg)).collect();
+                    let name = if *function == Math::Ln { "ln" } else { intrinsic(*function, e.ty) };
+                    return self.device_math(name, e.ty, &args);
+                }
                 let mut args: Vec<_> = args.iter().map(|arg| format!("{ty} {}", self.expr(arg))).collect();
                 let name = intrinsic(*function, e.ty);
                 if name == "abs" {
@@ -1643,29 +1800,29 @@ impl<'w, 'm> Writer<'w, 'm> {
             }
             TypedExprKind::Print(args) => {
                 let mut formats = Vec::new();
-                let mut operands = String::new();
+                let mut values = Vec::new();
                 for x in args {
                     let value = self.expr(x);
-                    if x.ty == Ty::BOOL {
-                        let word = self.value(&format!("select i1 {value}, ptr @apx.rt.true, ptr @apx.rt.false"));
-                        operands += &format!(", ptr {word}");
-                        formats.push("%s");
-                        continue;
-                    }
                     // C passes every number to `printf` as 64 bits. As many digits as the type can be trusted for.
                     let (format, wide) = match x.ty.base {
+                        Base::Bool => ("%s", Base::Bool),
                         Base::F32 => ("%.7g", Base::F64),
                         Base::F64 => ("%.15g", Base::F64),
                         Base::Usize => ("%llu", Base::Usize),
                         _ => ("%lld", Base::I64),
                     };
-                    let value = self.cast(&value, x.ty, Ty::value(wide));
-                    operands += &format!(", {} {value}", self.value_type(Ty::value(wide)));
+                    let wide = Ty::value(wide);
+                    values.push((self.cast(&value, x.ty, wide), wide));
                     formats.push(format);
                 }
                 // One call for the whole line, so lines from different threads do not mix.
                 let format = self.output.text(&(formats.join(" ") + "\n"));
-                self.line(&format!("call i32 (ptr, ...) @printf(ptr {format}{operands})"));
+                if self.output.device {
+                    self.device_print(&format, &values);
+                } else {
+                    let call = self.printf(&format, &values);
+                    self.out += &call;
+                }
                 String::new()
             }
             TypedExprKind::Struct(fields) => {
@@ -1687,16 +1844,82 @@ impl<'w, 'm> Writer<'w, 'm> {
         }
     }
 
+    /// Code that prints one line. `values` are 64 bits wide, or `bool`s.
+    fn printf(&mut self, format: &str, values: &[(String, Ty)]) -> String {
+        let mut code = String::new();
+        let mut operands = String::new();
+        for (value, ty) in values {
+            if *ty == Ty::BOOL {
+                self.next_name += 1;
+                let word = format!("%t{}", self.next_name);
+                writeln!(code, "  {word} = select i1 {value}, ptr @apx.rt.true, ptr @apx.rt.false").unwrap();
+                write!(operands, ", ptr {word}").unwrap();
+            } else {
+                write!(operands, ", {} {value}", self.value_type(*ty)).unwrap();
+            }
+        }
+        writeln!(code, "  call i32 (ptr, ...) @printf(ptr {format}{operands})").unwrap();
+        code
+    }
+
+    /// Leaves the number of a function and the values it should print in a buffer that the CPU reads after the loop.
+    fn device_print(&mut self, format: &str, values: &[(String, Ty)]) {
+        self.output.needs.careful = true;
+        let id = self.output.next_printer;
+        self.output.next_printer += 1;
+        let bytes = 8 * (values.len() + 1);
+
+        let line = self.value(&format!("call ptr @apx.rt.record(i64 {bytes})"));
+        let fits = self.value(&format!("icmp ne ptr {line}, null"));
+        let [write, end] = ["print.write", "print.end"].map(|name| self.new_label(name));
+        self.branch(&fits, &write, &end);
+        self.start_block(write);
+        self.line(&format!("store i64 {id}, ptr {line}"));
+        let mut printer = String::new();
+        let mut loaded = Vec::new();
+        for (i, (value, ty)) in values.iter().enumerate() {
+            let at = format!("getelementptr inbounds i64, ptr {{}}, i64 {}", i + 1);
+            let to = self.value(&at.replace("{}", &line));
+            self.store(&to, *ty, value);
+            writeln!(printer, "  %at.{i} = {}", at.replace("{}", "%line")).unwrap();
+            writeln!(printer, "  %value.{i} = load {}, ptr %at.{i}", self.memory_type(*ty)).unwrap();
+            if *ty == Ty::BOOL {
+                writeln!(printer, "  %bit.{i} = trunc i8 %value.{i} to i1").unwrap();
+            }
+            loaded.push((format!("%{}.{i}", if *ty == Ty::BOOL { "bit" } else { "value" }), *ty));
+        }
+        self.jump(&end);
+        self.start_block(end);
+        printer += &self.printf(format, &loaded);
+        writeln!(
+            self.output.printers,
+            "\ndefine internal i64 @apx.gpu.printer.{id}(ptr %line) {{\n{printer}  ret i64 {bytes}\n}}"
+        )
+        .unwrap();
+    }
+
+    /// Calls a function from `runtime/math.ll`, which only has versions for `f64`.
+    fn device_math(&mut self, name: &str, ty: Ty, args: &[String]) -> String {
+        let wide = Ty::value(Base::F64);
+        let args: Vec<_> = args.iter().map(|arg| format!("double {}", self.cast(arg, ty, wide))).collect();
+        let result = self.value(&format!("call double @apx.rt.{name}({})", args.join(", ")));
+        self.cast(&result, wide, ty)
+    }
+
     fn call(&mut self, id: FunctionId, args: &[TypedExpr]) -> String {
         let callee = &self.module.functions[id];
         if self.output.device {
-            self.output.called.push(id);
+            self.output.needs.calls.push(id);
         }
         let mut operands = Vec::new();
         for arg in args {
             match (&arg.kind, arg.ty.base) {
                 (TypedExprKind::Borrow(place), Base::Soa { .. }) => {
                     let (columns, len) = self.columns(place);
+                    // A function that starts loops on the GPU itself takes care of what it needs.
+                    if self.tracked && !self.output.starters[id] {
+                        columns.iter().for_each(|column| self.touch(column, arg.ty.by == By::Mut));
+                    }
                     operands.extend(columns.iter().map(|column| format!("ptr {column}")));
                     operands.push(format!("i64 {len}"));
                 }
@@ -1721,6 +1944,9 @@ impl<'w, 'm> Writer<'w, 'm> {
     fn binary(&mut self, op: BinaryOp, ty: Ty, l: &str, r: &str, flags: &str, span: Span) -> String {
         use BinaryOp::*;
         let name = self.value_type(ty);
+        if self.output.device && ty.is_float() && op == Rem {
+            return self.device_math("fmod", ty, &[l.into(), r.into()]);
+        }
         if ty.is_float() {
             let instruction = match op {
                 Add => "fadd",
