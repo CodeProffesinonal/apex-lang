@@ -68,15 +68,15 @@ multiply-adds and a share in the total energy.
 | | C++ AoS | C++ hand-tuned SoA | Apex SIMD | Apex parallel + SIMD |
 |---|---:|---:|---:|---:|
 | Source in [`benchmarks`](benchmarks) | `particles_aos.cpp` | `particles_soa.cpp` | `particles_simd.apx` | `particles_parallel.apx` |
-| Fast cores used | 1 | 1 | 1 | 8 |
-| **Whole program**, median | 532.0 ms | 121.7 ms | 121.2 ms | 41.3 ms |
-| Million particles/s | 376 | 1643 | 1650 | 4846 |
-| Speedup over C++ AoS | 1.00x | 4.37x | 4.39x | 12.89x |
-| Speedup over C++ SoA | 0.23x | 1.00x | 1.00x | 2.95x |
-| **Without process startup** | 518.6 ms | 107.5 ms | 107.0 ms | 18.5 ms |
-| Million particles/s | 386 | 1860 | 1869 | 10782 |
-| Speedup over C++ AoS | 1.00x | 4.82x | 4.85x | 27.96x |
-| Speedup over C++ SoA | 0.21x | 1.00x | 1.00x | 5.80x |
+| Cores used | 1 | 1 | 1 | 20 (8 fast, 12 slow) |
+| **Whole program**, median | 508.1 ms | 83.3 ms | 79.4 ms | 20.9 ms |
+| Million particles/s | 394 | 2402 | 2518 | 9571 |
+| Speedup over C++ AoS | 1.00x | 6.10x | 6.40x | 24.32x |
+| Speedup over C++ SoA | 0.16x | 1.00x | 1.05x | 3.98x |
+| **Without process startup** | 495.5 ms | 70.4 ms | 66.9 ms | 9.9 ms |
+| Million particles/s | 404 | 2843 | 2990 | 20111 |
+| Speedup over C++ AoS | 1.00x | 7.04x | 7.41x | 49.83x |
+| Speedup over C++ SoA | 0.14x | 1.00x | 1.05x | 7.07x |
 
 Intel Core i7-14700F, Windows 11, Clang 23.1.7, median of 21 runs.
 
@@ -95,13 +95,16 @@ in this run it was 0.0015%.
 
 What this does and does not show:
 
-- **On one core, Apex matches hand-tuned C++. It does not beat it.** Both loops come down to the same instructions. The
-  gain is over the C++ most people write first, a `std::vector` of structs. The tuned version needs separate aligned
-  arrays, `__restrict` and a pragma; in Apex the plain loop is enough.
-- **The parallel version uses 8 cores against 1.** C++ with threads would gain from them too; that was not measured.
-- **Starting a process takes 13 to 23 ms on this PC**, a large part of the fastest version's time. That is why both views
-  are in the table. Judged by 8,000 extra steps, the parallel loop is 7.0 times as fast as the SIMD loop.
-- Single runs were up to 28% slower than the median.
+- **On one core, Apex matches hand-tuned C++.** The hot loops have the same instructions, and the 5% between them is
+  within what changes from run to run. The gain is over the C++ most people write first: a `std::vector` of structs that
+  moves every particle one step at a time. The tuned version needs separate aligned arrays, `__restrict`, a pragma and
+  [batches](#simd-for) cut by hand. In Apex the plain loop is enough.
+- **The parallel version uses all cores against 1.** C++ with threads would gain from them too; that was not measured.
+- **Starting a process takes 11 to 13 ms on this PC**, more than half of the fastest version's time. That is why both
+  views are in the table. With 20,000 steps instead of 2,000, where startup hardly matters, the parallel version was 62
+  times as fast as the C++ AoS version and 8.3 times as fast as Apex on one core.
+- Single runs were up to 73% slower than the median, and where a hot loop happens to end up in memory can make a
+  difference of about 10%.
 
 ## The language
 
@@ -150,11 +153,43 @@ Runs several passes at once in vector registers. In return:
 
 - Variables from outside the loop can only change with `+=`, `-=` or `*=`, and can only be read after the loop.
 - Float sums may be added up in a different order. Ordinary loops never do that.
-- There is no `break`, `continue`, `return`, `print` or inner loop.
+- There is no `break`, `continue`, `return` or `print`.
 - **Indexes are not checked.** `simd for p in particles` is always safe; with `simd for i in 0..n`, make sure that `n`
   fits.
 
 Floats are rounded after every operation. For a fused multiply-add, which is faster and more precise, write `fma`.
+
+When every element goes through many rounds, put the rounds inside:
+
+```rust
+struct Ball {
+    height: f32,
+    speed: f32,
+}
+
+fn fall(balls: &mut soa[Ball], steps: usize) {
+    simd for b in balls {
+        for i in 0..steps {
+            b.speed -= 9.81 * 0.001;
+            b.height += b.speed * 0.001;
+        }
+    }
+}
+
+fn main() {
+    let mut balls = soa[Ball; 100000];
+    fall(&mut balls, 1000);
+    print(balls[0].height < -4.9, balls[99999].height == balls[0].height);
+}
+```
+
+Apex then takes 512 elements at a time through all rounds before it moves on, so they stay in the CPU's fastest cache.
+In the benchmark above, that made one core about 1.5 times as fast. In return:
+
+- The inner `for` must be the only thing in the `simd for`, with nothing else around it and no further loop inside.
+- All elements go through the same number of rounds.
+- The loop may only write to the element at its own index, and nothing else may read what it writes, as in a
+  `parallel for`.
 
 ### `parallel for`
 
@@ -180,12 +215,12 @@ fn forces(bodies: &soa[Body], out: &mut soa[Body]) {
 }
 ```
 
-- Work is always cut into the same 64 pieces and added up in the same order, so results do not depend on the number of
-  cores.
+- Work is always cut into the same 64 pieces (256 for a `parallel simd for` with rounds inside) and added up in the same
+  order, so results do not depend on the number of cores.
 - Starting a loop takes about 2 microseconds, so very short loops are faster without `parallel`.
-- On a CPU with fast and slow cores, the slow ones join once a loop has run for about 50 microseconds. They made long
-  loops about 20% faster, but in short ones they only got in the way: with them, the benchmark above was slower than on a
-  single fast core.
+- On a CPU with fast and slow cores, the slow ones join once a loop has run for about 50 microseconds. In short
+  loops they only get in the way: with one parallel loop for each step, the benchmark above was slower with them than on
+  a single fast core.
 - A parallel loop inside a function that was itself called from one runs on a single core.
 
 ### `comptime`

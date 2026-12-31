@@ -532,6 +532,9 @@ enum Access {
 struct Lanes {
     parallel: bool,
     simd: bool,
+    /// A `simd for` with nothing in it but another `for`. The lanes then run in batches, each batch finishing the inner
+    /// loop before the next one starts, so they must be as independent as threads.
+    batched: bool,
     index: LocalId,
     /// Locals from here on belong to one pass of the loop.
     first_local: LocalId,
@@ -758,8 +761,9 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
             StmtKind::Return(_) => Some("`return` is not allowed inside a `simd for`: all lanes must finish together"),
             StmtKind::Break => Some("`break` is not allowed inside a `simd for`: all lanes must finish together"),
             StmtKind::Continue => Some("`continue` is not allowed inside a `simd for`; use an `if` instead"),
+            StmtKind::For { .. } if lanes.batched && lanes.depth == self.loop_depth => None,
             StmtKind::While { .. } | StmtKind::For { .. } => {
-                Some("a loop is not allowed inside a `simd for`; put `simd` on the innermost loop")
+                Some("inside a `simd for`, the only loop allowed is a single plain `for` around everything else")
             }
             _ => None,
         }
@@ -909,10 +913,10 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
         for lanes in self.lanes.iter_mut().filter(|lanes| target.owner < lanes.first_local) {
             let (which, each) = lanes.names();
             if let Some(Step::Element(index) | Step::Column { index, .. }) = target.place.path.last() {
-                if lanes.parallel {
+                if lanes.parallel || lanes.batched {
                     if plain_index(&target.place) != Some(lanes.index) {
-                        let rule = "a thread may only write the element at the loop's own index";
-                        return err(span, format!("this could write to `{name}` from two threads at once: {rule}"));
+                        let rule = format!("a {each} may only write the element at the loop's own index");
+                        return err(span, format!("this could write to `{name}` from two {each}s at once: {rule}"));
                     }
                     lanes.writes.push(target.owner);
                     continue;
@@ -996,10 +1000,21 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
                 (index, start, end)
             }
         };
+        if let Some(lanes) = self.lanes.last().filter(|lanes| lanes.simd) {
+            let inside = |r: &&Read| start.span.start <= r.span.start && r.span.end <= end.span.end;
+            if let Some(read) = lanes.reads.iter().filter(|r| r.local >= lanes.first_local).find(inside) {
+                return err(
+                    read.span,
+                    "all lanes must run this loop equally often, but this differs from lane to lane",
+                );
+            }
+        }
         if parallel || simd {
+            let is_loop = |s: &Stmt| matches!(s.kind, StmtKind::For { parallel: false, simd: false, .. });
             self.lanes.push(Lanes {
                 parallel,
                 simd,
+                batched: simd && body.len() == 1 && is_loop(&body[0]),
                 index,
                 first_local,
                 depth: self.loop_depth + 1,
@@ -1028,7 +1043,7 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
             let rule = "it may only use the element at the loop's own index";
             return err(
                 read.span,
-                format!("another thread could be changing this: since this {which} writes to `{name}`, {rule}"),
+                format!("another {each} could be changing this: since this {which} writes to `{name}`, {rule}"),
             );
         }
         let parallel = parallel.then(|| lanes.captures.into_iter().collect());
@@ -1805,7 +1820,11 @@ mod tests {
         body_rejects(&simd("if p.x > 0.0 { break; }"), "`break` is not allowed", "break;");
         body_rejects(&simd("continue;"), "`continue` is not allowed", "continue;");
         body_rejects(&simd("print(p.x);"), "`print` cannot run inside", "print(p.x)");
-        body_rejects(&simd("for i in 0..4 { }"), "put `simd` on the innermost loop", "for i in 0..4 { }");
+        let only = "the only loop allowed is a single plain `for`";
+        body_rejects(&simd("p.x = 1.0; for i in 0..4 { }"), only, "for i in 0..4 { }");
+        body_rejects(&simd("while true { }"), only, "while true { }");
+        body_rejects(&simd("simd for i in 0..4 { }"), only, "simd for i in 0..4 { }");
+        body_rejects(&simd("parallel for i in 0..4 { }"), only, "parallel for i in 0..4 { }");
         body_rejects(&simd("let s = soa[Particle; 4];"), "cannot be created inside", "soa[Particle; 4]");
 
         body_rejects(&simd("total = p.x;"), "only with `+=`, `-=` or `*=`", "total");
@@ -1828,6 +1847,34 @@ mod tests {
         ));
         body_accepts("simd for i in 0..n { ps[i].x = ro[i].x; a *= 2; } total = 1.0; total += 1.0;");
         body_accepts("for p in ps { total = p.x; if total > 1.0 { return; } }");
+    }
+
+    #[test]
+    fn loops_inside_simd_loops() {
+        let steps = |stmts: &str| format!("simd for p in ps {{ for i in 0..n {{ {stmts} }} }}");
+        body_accepts(&steps("p.x += p.y * f; total += p.x; if i > 3 { a += 1; }"));
+        body_accepts(&format!("parallel {}", steps("p.x = half(p.x) + i as f32; total += p.x;")));
+        body_accepts("simd for i in 0..ps.len { for q in ro { ps[i].x += q.x - ro[i].y; } }");
+        body_rejects(&steps("break;"), "`break` is not allowed inside a `simd for`", "break;");
+        body_rejects(&steps("return;"), "`return` is not allowed inside a `simd for`", "return;");
+        body_rejects(&steps("for j in 0..4 { }"), "the only loop allowed is a single plain `for`", "for j in 0..4 { }");
+        body_rejects(&steps("total += p.x; p.y = total;"), "can only be read after it", "total");
+
+        let equally = "all lanes must run this loop equally often";
+        body_rejects("simd for i in 0..n { for j in 0..i { a += 1; } }", equally, "i");
+        body_rejects("simd for i in 0..n { for j in i * 2..n { a += 1; } }", equally, "i");
+        body_rejects("simd for p in ro { for j in 0..p.x as usize { a += 1; } }", equally, "p.x");
+        body_rejects("simd for i in 0..n { for j in 0..ro[i].x as usize { a += 1; } }", equally, "i");
+        body_accepts("simd for i in 0..n { for j in b..ro[0].x as i32 { a += 1; } }");
+
+        // Batches finish one after the other, so a lane must not see what another one writes.
+        let both = |stmts: &str| format!("simd for i in 0..n {{ for j in 0..n {{ {stmts} }} }}");
+        body_rejects(&both("ps[i / 2].x += 1.0;"), "from two lanes at once: a lane may only write", "ps[i / 2].x");
+        body_rejects(&both("ps[j].x += 1.0;"), "from two lanes at once", "ps[j].x");
+        body_rejects(&both("ps[i].x = ps[j].x;"), "another lane could be changing this", "ps[j].x");
+        let bound = "simd for i in 0..n { for j in 0..ps[0].x as usize { ps[i].x += 1.0; } }";
+        body_rejects(bound, "another lane could be changing this", "ps[0].x");
+        body_accepts(&both("ps[i].x += ps[i].y * ro[j].x;"));
     }
 
     #[test]

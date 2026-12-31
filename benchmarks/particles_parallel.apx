@@ -1,4 +1,4 @@
-// 100,000 particles orbit a heavy mass at the origin for 2,000 steps, on every fast core with SIMD.
+// 100,000 particles orbit a heavy mass at the origin for 2,000 steps, on every core with SIMD.
 // The other files in this folder do exactly the same math. Clang fuses `a * b + c` in C++ by itself, Apex only on
 // request, so every place where that happens there has an `fma` here.
 
@@ -36,21 +36,23 @@ fn setup(particles: &mut soa[Particle]) {
     }
 }
 
-// Moves every particle and returns the total energy.
-fn step(particles: &mut soa[Particle], dt: f32) -> f32 {
+// Moves every particle through all steps and returns the total energy.
+fn run_steps(particles: &mut soa[Particle], dt: f32) -> f32 {
     let mut energy: f32 = 0.0;
     parallel simd for p in particles {
-        let r2 = fma(p.z, p.z, fma(p.x, p.x, p.y * p.y)) + 0.01;
-        let inv = 1.0 / sqrt(r2);
-        let pull = inv * inv * inv * dt;
-        p.vx = fma(-p.x, pull, p.vx);
-        p.vy = fma(-p.y, pull, p.vy);
-        p.vz = fma(-p.z, pull, p.vz);
-        p.x = fma(p.vx, dt, p.x);
-        p.y = fma(p.vy, dt, p.y);
-        p.z = fma(p.vz, dt, p.z);
-        let speed2 = fma(p.vz, p.vz, fma(p.vx, p.vx, p.vy * p.vy));
-        energy += p.mass * fma(0.5, speed2, -inv);
+        for i in 0..STEPS {
+            let r2 = fma(p.z, p.z, fma(p.x, p.x, p.y * p.y)) + 0.01;
+            let inv = 1.0 / sqrt(r2);
+            let pull = inv * inv * inv * dt;
+            p.vx = fma(-p.x, pull, p.vx);
+            p.vy = fma(-p.y, pull, p.vy);
+            p.vz = fma(-p.z, pull, p.vz);
+            p.x = fma(p.vx, dt, p.x);
+            p.y = fma(p.vy, dt, p.y);
+            p.z = fma(p.vz, dt, p.z);
+            let speed2 = fma(p.vz, p.vz, fma(p.vx, p.vx, p.vy * p.vy));
+            energy += p.mass * fma(0.5, speed2, -inv);
+        }
     }
     return energy;
 }
@@ -58,18 +60,14 @@ fn step(particles: &mut soa[Particle], dt: f32) -> f32 {
 fn main() -> i32 {
     let mut particles = soa[Particle; PARTICLES];
     setup(&mut particles);
-
-    let mut energy = 0.0;
-    for i in 0..STEPS {
-        energy += step(&mut particles, DT) as f64;
-    }
+    let energy = run_steps(&mut particles, DT);
 
     // Added up in order and in f64, so the check itself is exact and the same everywhere.
     let mut spread = 0.0;
     for p in &particles {
         spread += fma(p.z, p.z, fma(p.x, p.x, p.y * p.y)) as f64;
     }
-    print_f64(energy);
+    print_f64(energy as f64);
     print_f64(spread);
     return 0;
 }

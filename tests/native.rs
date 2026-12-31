@@ -67,7 +67,7 @@ fn sample_ir_has_the_promised_annotations() {
         assert!(
             ir.contains(&format!(
                 "%swarm.0.{column} = call noalias align 64 ptr @apx.rt.alloc(i64 400000, i64 {})",
-                i * 64
+                i * 576
             )),
             "{ir}"
         );
@@ -515,6 +515,74 @@ fn long_parallel_loops_also_get_the_slow_cores() {
 }
 
 #[test]
+fn loops_inside_simd_loops_run_in_batches() {
+    // Around the batch size, the 1,024 passes that a last batch may just miss, and both ways to cut chunks.
+    let setup = "let mut right = true; let mut chained = true; let mut sums = true; let mut signed = true;
+         for k in 0..12 {
+             let n = SIZES[k].n;
+             let mut a = soa[P; 5000]; let mut b = soa[P; 5000];
+             for i in 0..a.len { a[i].x = i as f32 * 0.25; b[i].x = a[i].x; }
+             let mut e: f32 = 0.0; let mut count: usize = 0; let mut product = 1;
+             simd for i in 0..n { for s in 0..7 { a[i].x = a[i].x * 0.5 + s as f32; a[i].n += i; e += 1.0; count += i; } }
+             let mut f: f32 = 0.0; let mut all: usize = 0;
+             parallel simd for i in 0..n { for s in 0..7 { b[i].x = b[i].x * 0.5 + s as f32; b[i].n += i; f += 1.0; all += i; } }
+             let mut want: usize = 0;
+             for i in 0..a.len {
+                 let mut x = i as f32 * 0.25;
+                 let mut m: usize = 0;
+                 if i < n { for s in 0..7 { x = x * 0.5 + s as f32; m += i; } }
+                 want += m;
+                 right = right && a[i].x == x && a[i].n == m;
+                 chained = chained && b[i].x == x && b[i].n == m;
+             }
+             sums = sums && count == want && all == want && e == (n * 7) as f32 && f == e;
+             let end = n as i32 - 600;
+             let mut low = 0; let mut passes = 0;
+             simd for i in -600..end { for s in 3..5 { low += i * s as i32; passes += 1; } }
+             let mut low2 = 0; for i in -600..end { low2 += i * 7; }
+             simd for i in 0..n { for s in 0..2 { product *= 3; } } let mut product2 = 1; for i in 0..n * 2 { product2 *= 3; }
+             signed = signed && low == low2 && passes == n as i32 * 2 && product == product2;
+         }
+         // 30 million equal parts in an `f32`: one long sum would be off by far more.
+         let mut long: f32 = 0.0; simd for i in 0..100000 { for s in 0..300 { long += 0.1; } }";
+    let items = "struct P { x: f32, n: usize } struct S { n: usize } comptime let SIZES = sizes();
+         comptime fn sizes() -> soa[S; 12] {
+             let mut s = soa[S; 12];
+             s[1].n = 1; s[2].n = 15; s[3].n = 17; s[4].n = 511; s[5].n = 512; s[6].n = 1023; s[7].n = 1024;
+             s[8].n = 1025; s[9].n = 1537; s[10].n = 4095; s[11].n = 5000;
+             return s;
+         }";
+    all_true("batches", items, setup, &["right", "chained", "sums", "signed", "abs(long - 3000000.0) < 100.0"]);
+}
+
+#[test]
+fn loops_inside_simd_loops_over_elements() {
+    // Every body feels every source, and both kinds of loop mix in one program, also inside a parallel loop.
+    all_true(
+        "batched_elements",
+        "struct B { x: f32, pull: f32 }
+         fn pulls(bodies: &mut soa[B], from: &soa[B]) {
+             simd for b in bodies { for f in from { b.pull += (f.x - b.x) * 0.5; } }
+         }
+         fn count() -> usize {
+             let mut n: usize = 0; parallel simd for i in 0..2000 { for s in 0..3 { n += 1; } } return n;
+         }",
+        "let mut a = soa[B; 700]; let mut c = soa[B; 700]; let mut from = soa[B; 9];
+         for i in 0..700 { a[i].x = i as f32; c[i].x = i as f32; } for i in 0..9 { from[i].x = i as f32; }
+         pulls(&mut a, &from);
+         parallel simd for b in c { for f in &from { b.pull += (f.x - b.x) * 0.5; } }
+         let mut same = true; for i in 0..700 { same = same && a[i].pull == c[i].pull && a[i].pull == 18.0 - i as f32 * 4.5; }
+         let mut turns: usize = 0; let mut inner: usize = 0;
+         for round in 0..300 {
+             parallel simd for i in 0..50 { for s in 0..3 { turns += 1; } }
+             parallel for i in 0..100 { turns += 1; }
+         }
+         parallel for i in 0..5 { inner += count(); }",
+        &["same", "turns == 300 * 250", "inner == 5 * 6000"],
+    );
+}
+
+#[test]
 fn thread_pool_survives_many_loops_and_pauses() {
     // Back to back loops keep the threads watching, the pauses in between send them to sleep.
     let code = run(
@@ -596,7 +664,7 @@ fn every_error_is_reported() {
 fn readme_examples_work() {
     let readme = include_str!("../README.md").replace("\r\n", "\n");
     let examples: Vec<_> = readme.split("```rust\n").skip(1).map(|rest| rest.split("```").next().unwrap()).collect();
-    assert_eq!(examples.len(), 4);
+    assert_eq!(examples.len(), 5);
     for (i, example) in examples.into_iter().enumerate() {
         let name = format!("readme{i}");
         let output = apex(&name, if example.contains("fn main") { "run" } else { "check" }, example, &[]);
@@ -604,7 +672,7 @@ fn readme_examples_work() {
         let text = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
         assert_eq!(
             text.trim_end(),
-            ["100000", "1.5", &format!("{}: ok", temp("readme2.apx").display()), "256 1 5050"][i]
+            ["100000", "1.5", "true true", &format!("{}: ok", temp("readme3.apx").display()), "256 1 5050"][i]
         );
     }
 }

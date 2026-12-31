@@ -7,6 +7,8 @@
 //! and a bad index or an integer division by zero stops the program. The one exception is an index inside `simd for`,
 //! which is not checked.
 //!
+//! A `simd for` around another `for` runs in batches that fit in the cache, see `simd_loop`.
+//!
 //! A `parallel for` becomes a function that runs one chunk of the loop, called by the thread pool in
 //! `PARALLEL_RUNTIME`.
 
@@ -89,9 +91,11 @@ define internal void @apx.rt.free(ptr %buffer) noinline {
 
 /// The thread pool, only included in programs with a `parallel for`.
 ///
-/// Every loop is cut into 64 chunks, whatever the number of threads, so sums come out the same on every computer. Each
-/// thread starts at its own chunk, which keeps data in the same core's cache from loop to loop, and then helps with
-/// what is left. A chunk is claimed by writing the number of the current loop (`generation`) over an older one. A
+/// Every loop is cut into 64 chunks, whatever the number of threads, so sums come out the same on every computer. A
+/// `parallel simd for` around another `for` takes long, so it gets 256: that leaves less waiting for whichever core
+/// works on the last one. The lowest bit of a loop's number (`generation`) says which of the two it is, so even a thread
+/// that wakes up late never mixes them up. Each thread starts at its own chunk, which keeps data in the same core's cache from loop to loop, and then helps with
+/// what is left. A chunk is claimed by writing the number of the current loop over an older one. A
 /// thread that wakes up late therefore finds everything claimed, and the main thread never has to wait for it.
 ///
 /// There is a thread for every logical processor. On a CPU with fast and slow cores, the slow ones only join loops that
@@ -115,7 +119,7 @@ declare void @llvm.x86.sse2.pause()
 ; Each on a cache line of its own, since different threads write them.
 @apx.rt.generation = internal global i64 0, align 64
 @apx.rt.finished = internal global i64 0, align 64
-@apx.rt.claims = internal global [64 x i64] zeroinitializer, align 64
+@apx.rt.claims = internal global [256 x i64] zeroinitializer, align 64
 ; The last loop that the slow cores were called to.
 @apx.rt.called = internal global i64 0, align 64
 @apx.rt.body = internal global ptr null, align 64
@@ -123,8 +127,8 @@ declare void @llvm.x86.sse2.pause()
 @apx.rt.started = internal global i8 0
 @apx.rt.busy = internal global i8 0
 
-; Runs `%body(%context, chunk)` for the chunks 0 to 63. Inside another parallel loop, simply one after the other.
-define internal void @apx.rt.parallel(ptr %body, ptr %context) noinline {
+; Runs `%body(%context, chunk)` for all `%chunks`, 64 or 256. Inside another parallel loop, simply one after the other.
+define internal void @apx.rt.parallel(ptr %body, ptr %context, i64 %chunks) noinline {
 entry:
   %busy = load i8, ptr @apx.rt.busy
   %nested = icmp ne i8 %busy, 0
@@ -133,7 +137,7 @@ serial:
   %chunk = phi i64 [ 0, %entry ], [ %chunk.next, %serial ]
   call void %body(ptr %context, i64 %chunk)
   %chunk.next = add i64 %chunk, 1
-  %more = icmp ult i64 %chunk.next, 64
+  %more = icmp ult i64 %chunk.next, %chunks
   br i1 %more, label %serial, label %end
 prepare:
   store i8 1, ptr @apx.rt.busy
@@ -148,14 +152,18 @@ publish:
   store atomic ptr %context, ptr @apx.rt.context monotonic, align 8
   store atomic i64 0, ptr @apx.rt.finished monotonic, align 8
   %old = load atomic i64, ptr @apx.rt.generation monotonic, align 8
-  %generation = add i64 %old, 1
+  %even = and i64 %old, -2
+  %later = add i64 %even, 2
+  %many = icmp ne i64 %chunks, 64
+  %bit = zext i1 %many to i64
+  %generation = or i64 %later, %bit
   %swapped = atomicrmw xchg ptr @apx.rt.generation, i64 %generation seq_cst
   call void @WakeByAddressAll(ptr @apx.rt.generation)
   call void @apx.rt.work(i64 %generation, i64 0, i1 true)
   br label %check
 check:
   %finished = load atomic i64, ptr @apx.rt.finished acquire, align 8
-  %all = icmp eq i64 %finished, 64
+  %all = icmp eq i64 %finished, %chunks
   br i1 %all, label %done, label %wait
 wait:
   call void @apx.rt.wait(ptr @apx.rt.finished, i64 %finished)
@@ -167,9 +175,16 @@ end:
   ret void
 }
 
-; Claims and runs chunks until none are left, starting at chunk `%first`. The main thread also watches the time.
+; Claims and runs chunks until none are left, starting `%first` 64ths into the loop. The main thread also watches the
+; time.
 define internal void @apx.rt.work(i64 %generation, i64 %first, i1 %main) {
 entry:
+  %bit = and i64 %generation, 1
+  %many = icmp ne i64 %bit, 0
+  %chunks = select i1 %many, i64 256, i64 64
+  %chunk.last = add i64 %chunks, -1
+  %scale = lshr i64 %chunks, 6
+  %from = mul i64 %first, %scale
   ; A late thread may read the next loop's values here, but then it cannot claim anything.
   %body = load atomic ptr, ptr @apx.rt.body monotonic, align 8
   %context = load atomic ptr, ptr @apx.rt.context monotonic, align 8
@@ -178,12 +193,12 @@ entry:
 next:
   %offset = phi i64 [ 0, %entry ], [ %offset.next, %skip ]
   %done = phi i64 [ 0, %entry ], [ %done.next, %skip ]
-  %over = icmp eq i64 %offset, 64
+  %over = icmp eq i64 %offset, %chunks
   br i1 %over, label %report, label %look
 look:
-  %sum = add i64 %first, %offset
-  %chunk = and i64 %sum, 63
-  %claim = getelementptr inbounds [64 x i64], ptr @apx.rt.claims, i64 0, i64 %chunk
+  %sum = add i64 %from, %offset
+  %chunk = and i64 %sum, %chunk.last
+  %claim = getelementptr inbounds [256 x i64], ptr @apx.rt.claims, i64 0, i64 %chunk
   %seen = load atomic i64, ptr %claim monotonic, align 8
   %free = icmp ult i64 %seen, %generation
   br i1 %free, label %try, label %skip
@@ -218,7 +233,7 @@ report:
 count:
   %before = atomicrmw add ptr @apx.rt.finished, i64 %done acq_rel
   %after = add i64 %before, %done
-  %last = icmp eq i64 %after, 64
+  %last = icmp eq i64 %after, %chunks
   br i1 %last, label %wake, label %end
 wake:
   call void @WakeByAddressSingle(ptr @apx.rt.finished)
@@ -359,17 +374,20 @@ done:
   ret i64 %mask
 }
 
-; First and last (excluded) pass of one of the 64 chunks of `%len` passes. In long loops, chunks start at multiples of
-; 16 passes, so that two threads do not write to the same cache line.
-define internal { i64, i64 } @apx.rt.chunk(i64 %len, i64 %chunk) alwaysinline {
-  %whole = lshr i64 %len, 6
-  %rest = and i64 %len, 63
+; First and last (excluded) pass of one of the `%chunks` chunks of `%len` passes. In long loops and in those with 256
+; chunks, which are always SIMD, chunks start at multiples of 16 passes, so that two threads do not write to the same
+; cache line.
+define internal { i64, i64 } @apx.rt.chunk(i64 %len, i64 %chunk, i64 %chunks) alwaysinline {
+  %whole = udiv i64 %len, %chunks
+  %rest = urem i64 %len, %chunks
   %some = icmp ne i64 %rest, 0
   %one = zext i1 %some to i64
   %exact = add i64 %whole, %one
   %up = add i64 %exact, 15
   %rounded = and i64 %up, -16
-  %long = icmp uge i64 %len, 1024
+  %enough = icmp uge i64 %len, 1024
+  %many = icmp ne i64 %chunks, 64
+  %long = or i1 %enough, %many
   %size = select i1 %long, i64 %rounded, i64 %exact
   %at = mul i64 %size, %chunk
   %first = call i64 @llvm.umin.i64(i64 %at, i64 %len)
@@ -868,7 +886,8 @@ impl<'w, 'm> Writer<'w, 'm> {
                 let range = [self.expr(start), self.expr(end)];
                 match parallel {
                     Some(captures) => self.parallel_loop(*index, &range, body, *simd, reductions, captures),
-                    None => self.counted_loop(*index, &range, body, simd.then_some(reductions)),
+                    None if *simd => self.simd_loop(*index, &range, body, reductions),
+                    None => self.counted_loop(*index, &range, None, |w| w.stmts(body)),
                 }
             }
             TypedStmt::Break | TypedStmt::Continue => {
@@ -888,7 +907,8 @@ impl<'w, 'm> Writer<'w, 'm> {
                 let (columns, _) = self.column_names(local, element);
                 for (field, column) in columns.iter().enumerate() {
                     let bytes = n * align(self.module, self.field_type(element, field));
-                    let stagger = self.buffers % 64 * 64;
+                    // Nine cache lines apart. In a small loop that runs over and over, one line apart was 10% slower.
+                    let stagger = self.buffers * 9 % 64 * 64;
                     self.buffers += 1;
                     self.line(&format!(
                         "{column} = call noalias align 64 ptr @apx.rt.alloc(i64 {bytes}, i64 {stagger})"
@@ -955,13 +975,81 @@ impl<'w, 'm> Writer<'w, 'm> {
         self.store(&address, target.ty, &new);
     }
 
+    /// A loop inside a `simd for` moves to the outside, because only innermost loops can be vectorized:
+    ///
+    ///     for each batch of passes { for i in start..end { simd for p in batch { body } } }
+    ///
+    /// The checker made sure that no lane sees what another one does. A batch stays in the fastest cache while the inner
+    /// loop goes over it again and again, instead of all the data coming from memory every time.
+    // shortcut: always 512 passes, which suits elements of up to about 64 bytes, go by the element size if larger ones
+    // turn out slow.
+    fn simd_loop(&mut self, index: LocalId, [start, stop]: &[String; 2], body: &[TypedStmt], reductions: &[Reduction]) {
+        let [TypedStmt::For { index: inner, start: first, end: last, body, .. }] = body else {
+            return self.counted_loop(index, &[start.clone(), stop.clone()], Some(reductions), |w| w.stmts(body));
+        };
+        let ty = self.function.locals[index].ty;
+        let ty_name = self.value_type(ty);
+        let [test, inside, end] = ["batch.cond", "batch.body", "batch.end"].map(|name| self.new_label(name));
+        let slot = format!("%{test}.at");
+        self.alloca(&slot, &ty_name, align(self.module, ty));
+        self.store(&slot, ty, start);
+        self.jump(&test);
+        self.start_block(test.clone());
+        let at = self.load(&slot, ty);
+        let less = if ty == Ty::USIZE { "ult" } else { "slt" };
+        let more = self.value(&format!("icmp {less} {ty_name} {at}, {stop}"));
+        self.branch(&more, &inside, &end);
+
+        self.start_block(inside);
+        // The last batch takes up to 1,023 passes, so there is never a tiny one.
+        let left = self.value(&format!("sub {ty_name} {stop}, {at}"));
+        let final_one = self.value(&format!("icmp ult {ty_name} {left}, 1024"));
+        let after = self.value(&format!("add {ty_name} {at}, 512"));
+        let until = self.value(&format!("select i1 {final_one}, {ty_name} {stop}, {ty_name} {after}"));
+        let range = [self.expr(first), self.expr(last)];
+        // Every round and every batch is added up by itself first. One long `f32` sum would lose far more precision.
+        self.subtotal(reductions, |w| {
+            w.counted_loop(*inner, &range, None, |w| {
+                w.subtotal(reductions, |w| {
+                    w.counted_loop(index, &[at, until.clone()], Some(reductions), |w| w.stmts(body));
+                });
+            });
+        });
+        self.store(&slot, ty, &until);
+        self.jump(&test);
+        self.start_block(end);
+    }
+
+    /// Lets `inside` start its reductions from nothing, and only then combines them with what was there before.
+    fn subtotal(&mut self, reductions: &[Reduction], inside: impl FnOnce(&mut Self)) {
+        let mut totals = Vec::new();
+        for r in reductions {
+            let (slot, ty) = self.reduction(r);
+            totals.push(self.load(&slot, ty));
+            self.store(&slot, ty, neutral(r.op, ty));
+        }
+        inside(self);
+        for (r, total) in reductions.iter().zip(totals) {
+            let (slot, ty) = self.reduction(r);
+            let part = self.load(&slot, ty);
+            let total = self.binary(r.op, ty, &total, &part, "", Span { start: 0, end: 0 });
+            self.store(&slot, ty, &total);
+        }
+    }
+
+    /// Stack slot and type of a reduction variable.
+    fn reduction(&self, r: &Reduction) -> (String, Ty) {
+        let Slot::Stack(slot) = self.slot(r.local) else { unreachable!("sema only allows numbers") };
+        (slot, self.function.locals[r.local].ty)
+    }
+
     /// `simd` has the reductions of a `simd for`.
     fn counted_loop(
         &mut self,
         index: LocalId,
         [start, stop]: &[String; 2],
-        body: &[TypedStmt],
-        simd: Option<&Vec<Reduction>>,
+        simd: Option<&[Reduction]>,
+        body: impl FnOnce(&mut Self),
     ) {
         let ty = self.function.locals[index].ty;
         let counter = self.stack_slot(index);
@@ -983,7 +1071,7 @@ impl<'w, 'm> Writer<'w, 'm> {
         self.start_block(inside);
         self.jumps.push(Jump { next: next.clone(), end: end.clone(), depth: self.owned.len() });
         self.in_simd = simd.is_some();
-        self.stmts(body);
+        body(self);
         self.in_simd = false;
         self.jumps.pop();
         self.jump(&next);
@@ -1020,6 +1108,7 @@ impl<'w, 'm> Writer<'w, 'm> {
         let index_ty = f.locals[index].ty;
         let index_type = self.value_type(index_ty);
         // Each chunk has reduction variables of its own.
+        let chunks = if simd && matches!(body, [TypedStmt::For { .. }]) { 256 } else { 64 };
         let captures: Vec<_> =
             captures.iter().copied().filter(|id| reductions.iter().all(|r| r.local != *id)).collect();
 
@@ -1027,7 +1116,7 @@ impl<'w, 'm> Writer<'w, 'm> {
         passed.extend([(index_type.clone(), start.clone()), (index_type.clone(), stop.clone())]);
         let results: Vec<_> = reductions.iter().map(|r| format!("%results.{id}.{}", r.local)).collect();
         for (r, results) in reductions.iter().zip(&results) {
-            self.alloca(results, &format!("[64 x {}]", self.value_type(f.locals[r.local].ty)), 64);
+            self.alloca(results, &format!("[{chunks} x {}]", self.value_type(f.locals[r.local].ty)), 64);
             passed.push(("ptr".into(), results.clone()));
         }
 
@@ -1040,30 +1129,26 @@ impl<'w, 'm> Writer<'w, 'm> {
         for r in reductions {
             let slot = chunk.stack_slot(r.local);
             let ty = f.locals[r.local].ty;
-            let neutral = match (r.op, ty.is_float()) {
-                (BinaryOp::Mul, true) => "1.0",
-                (BinaryOp::Mul, false) => "1",
-                // Adding 0.0 would turn -0.0 into 0.0.
-                (_, true) => "-0.0",
-                (_, false) => "0",
-            };
-            chunk.store(&slot, ty, neutral);
+            chunk.store(&slot, ty, neutral(r.op, ty));
         }
         let less = if index_ty == Ty::USIZE { "ult" } else { "slt" };
         let any = chunk.value(&format!("icmp {less} {index_type} %range.start, %range.stop"));
         let [first, last] = ["%range.start", "%range.stop"].map(|n| chunk.cast(n, index_ty, Ty::value(Base::I64)));
         let distance = chunk.value(&format!("sub i64 {last}, {first}"));
         let len = chunk.value(&format!("select i1 {any}, i64 {distance}, i64 0"));
-        let range = chunk.value(&format!("call {{ i64, i64 }} @apx.rt.chunk(i64 {len}, i64 %chunk)"));
+        let range = chunk.value(&format!("call {{ i64, i64 }} @apx.rt.chunk(i64 {len}, i64 %chunk, i64 {chunks})"));
         let range = [0, 1].map(|end| {
             let offset = chunk.value(&format!("extractvalue {{ i64, i64 }} {range}, {end}"));
             let at = chunk.value(&format!("add i64 {first}, {offset}"));
             chunk.cast(&at, Ty::value(Base::I64), index_ty)
         });
-        chunk.counted_loop(index, &range, body, simd.then(|| reductions.to_vec()).as_ref());
+        if simd {
+            chunk.simd_loop(index, &range, body, reductions);
+        } else {
+            chunk.counted_loop(index, &range, None, |w| w.stmts(body));
+        }
         for (r, results) in reductions.iter().zip(&results) {
-            let ty = f.locals[r.local].ty;
-            let Slot::Stack(slot) = chunk.slot(r.local) else { unreachable!("sema only allows numbers") };
+            let (slot, ty) = chunk.reduction(r);
             let value = chunk.load(&slot, ty);
             let at =
                 chunk.value(&format!("getelementptr inbounds {}, ptr {results}, i64 %chunk", chunk.value_type(ty)));
@@ -1096,12 +1181,12 @@ impl<'w, 'm> Writer<'w, 'm> {
             let at = self.value(&format!("getelementptr inbounds {context_type}, ptr {context}, i32 0, i32 {i}"));
             self.line(&format!("store {ty} {value}, ptr {at}"));
         }
-        self.line(&format!("call void @apx.rt.parallel(ptr {name}.entry, ptr {context})"));
-        self.combine(reductions, &results);
+        self.line(&format!("call void @apx.rt.parallel(ptr {name}.entry, ptr {context}, i64 {chunks})"));
+        self.combine(reductions, &results, chunks);
     }
 
     /// Adds up what the chunks of a parallel loop found, always in the same order.
-    fn combine(&mut self, reductions: &[Reduction], results: &[String]) {
+    fn combine(&mut self, reductions: &[Reduction], results: &[String], chunks: usize) {
         if reductions.is_empty() {
             return;
         }
@@ -1111,15 +1196,14 @@ impl<'w, 'm> Writer<'w, 'm> {
         self.start_block(combine.clone());
         let chunk = self.value(&format!("phi i64 [ 0, %{before} ], [ %{combine}.next, %{combine} ]"));
         for (r, results) in reductions.iter().zip(results) {
-            let ty = self.function.locals[r.local].ty;
-            let Slot::Stack(slot) = self.slot(r.local) else { unreachable!("sema only allows numbers") };
+            let (slot, ty) = self.reduction(r);
             let at = self.value(&format!("getelementptr inbounds {}, ptr {results}, i64 {chunk}", self.value_type(ty)));
             let (total, part) = (self.load(&slot, ty), self.load(&at, ty));
             let total = self.binary(r.op, ty, &total, &part, "", Span { start: 0, end: 0 });
             self.store(&slot, ty, &total);
         }
         self.line(&format!("%{combine}.next = add i64 {chunk}, 1"));
-        let more = self.value(&format!("icmp ult i64 %{combine}.next, 64"));
+        let more = self.value(&format!("icmp ult i64 %{combine}.next, {chunks}"));
         self.branch(&more, &combine, &end);
         self.start_block(end);
     }
@@ -1418,6 +1502,17 @@ impl<'w, 'm> Writer<'w, 'm> {
             (false, false) => if b == "i64" { "sext" } else { "trunc" }.to_string(),
         };
         self.value(&format!("{instruction} {a} {value} to {b}"))
+    }
+}
+
+/// What a reduction starts from without changing the result.
+fn neutral(op: BinaryOp, ty: Ty) -> &'static str {
+    match (op, ty.is_float()) {
+        (BinaryOp::Mul, true) => "1.0",
+        (BinaryOp::Mul, false) => "1",
+        // Adding 0.0 would turn -0.0 into 0.0.
+        (_, true) => "-0.0",
+        (_, false) => "0",
     }
 }
 

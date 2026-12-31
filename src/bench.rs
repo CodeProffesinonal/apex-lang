@@ -149,14 +149,16 @@ fn difference(a: f64, b: f64) -> f64 {
 
 // ---- Assembly ----
 
-/// Instructions of the loop in `step` with the widest vectors, and of those the longest: the main loop, not the
-/// leftovers after it. A parallel loop has a function of its own, which also has `step` in its name.
+/// Instructions of the innermost loop in `step` with the widest vectors, and of those the longest: the main loop, not
+/// the leftovers after it. A parallel loop has a function of its own, which also has `step` in its name.
 fn hot_loop(assembly: &str) -> Option<Vec<String>> {
     let is_label = |line: &str| line.ends_with(':') && !line.starts_with(char::is_whitespace);
     let mut in_step = false;
     let mut labels = Vec::new();
     let mut code: Vec<String> = Vec::new();
     let mut best: Option<Vec<String>> = None;
+    // Where the last of the loops so far starts. A loop that starts before it, but ends after it, is around it.
+    let mut last_start = 0;
     for line in assembly.lines().map(|l| l.split('#').next().unwrap_or("").trim_end()) {
         if is_label(line) {
             if !line.starts_with('.') {
@@ -172,7 +174,8 @@ fn hot_loop(assembly: &str) -> Option<Vec<String>> {
         let target = line.split_once(' ').filter(|(name, _)| name.starts_with('j')).map(|(_, target)| target.trim());
         let start = labels.iter().find(|(label, _)| Some(label.as_str()) == target).map(|&(_, start)| start);
         code.push(line);
-        if let Some(start) = start {
+        if let Some(start) = start.filter(|&start| start >= last_start) {
+            last_start = start;
             let found = &code[start..];
             if best.as_ref().is_none_or(|best| (lanes(found), found.len()) > (lanes(best), best.len())) {
                 best = Some(found.to_vec());
@@ -352,6 +355,12 @@ mod tests {
         let hot = hot_loop(assembly).unwrap();
         assert_eq!((hot.len(), lanes(&hot), particles_per_pass(&hot)), (5, 8, 16), "{hot:?}");
         assert_eq!(hot.iter().filter(|l| mnemonic(l) == "vfmaddps").count(), 2);
+        // A loop around the main one is longer, but does not count.
+        let around = assembly
+            .replace("\n.LBB1_2:", "\n.LBB1_9:\n\tincq\t%rsi\n.LBB1_2:")
+            .replace("\n.LBB1_3:", "\n\tcmpq\t$9, %rsi\n\tjne\t.LBB1_9\n.LBB1_3:");
+        assert_ne!(around, assembly);
+        assert_eq!(hot_loop(&around), Some(hot));
         // The widest loop counts, whichever of the functions it is in.
         let parallel = format!("{assembly}apx.step.parallel.0:\n.LBB3_1:\n\tvsqrtps\t%zmm0, %zmm0\n\tjne\t.LBB3_1\n");
         assert_eq!(hot_loop(&parallel).map(|hot| lanes(&hot)), Some(16));

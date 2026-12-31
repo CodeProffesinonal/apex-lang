@@ -1,4 +1,6 @@
-// Hand-tuned C++: separate aligned arrays, __restrict pointers and a vectorization pragma. Same math as particles_simd.apx.
+// Hand-tuned C++: separate aligned arrays, __restrict pointers, a vectorization pragma and batches that fit in the cache.
+// Same math as particles_simd.apx.
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -56,8 +58,12 @@ int main() {
     setup();
 
     double energy = 0.0;
-    for (int i = 0; i < 2000; i++) {
-        energy += step(x, y, z, vx, vy, vz, mass, COUNT, 0.001f);
+    // No particle depends on another one, so each batch can do all its steps before the next one starts.
+    constexpr size_t BATCH = 512;
+    for (size_t b = 0; b < COUNT; b += BATCH) {
+        for (int i = 0; i < 2000; i++) {
+            energy += step(x + b, y + b, z + b, vx + b, vy + b, vz + b, mass + b, std::min(BATCH, COUNT - b), 0.001f);
+        }
     }
 
     double spread = 0.0;
