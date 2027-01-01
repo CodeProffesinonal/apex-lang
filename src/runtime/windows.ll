@@ -3,6 +3,9 @@
 
 declare ptr @__acrt_iob_func(i32)
 declare i32 @fprintf(ptr, ptr, ...)
+declare ptr @GetStdHandle(i32)
+declare i32 @WriteFile(ptr, ptr, i32, ptr, ptr)
+declare i32 @_isatty(i32)
 declare i32 @GetConsoleOutputCP()
 declare i32 @SetConsoleOutputCP(i32)
 declare i32 @atexit(ptr)
@@ -24,6 +27,22 @@ define internal void @apx.os.complain(ptr %message, i64 %a, i64 %b) {
   %stderr = call ptr @__acrt_iob_func(i32 2)
   call i32 (ptr, ptr, ...) @fprintf(ptr %stderr, ptr %message, i64 %a, i64 %b)
   ret void
+}
+
+; Writes to stdout. The C library would look at every character once more, to turn `\n` into `\r\n`.
+define internal void @apx.os.write(ptr %text, i64 %bytes) {
+  %written = alloca i32, align 4
+  %stdout = call ptr @GetStdHandle(i32 -11)
+  %size = trunc i64 %bytes to i32
+  %ok = call i32 @WriteFile(ptr %stdout, ptr %text, i32 %size, ptr %written, ptr null)
+  ret void
+}
+
+; Whether someone may be watching stdout.
+define internal i1 @apx.os.terminal() {
+  %device = call i32 @_isatty(i32 1)
+  %terminal = icmp ne i32 %device, 0
+  ret i1 %terminal
 }
 
 @apx.os.code_page = internal global i32 0

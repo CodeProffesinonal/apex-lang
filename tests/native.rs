@@ -517,6 +517,68 @@ fn print_writes_numbers() {
     assert_eq!(lines, ["-5", "-5000000000", "18446744073709551615", "0.1", "0.1", "0.333333333333333", "1e+300"]);
 }
 
+/// What `%.7g` or `%.15g` writes in C.
+fn general(x: f64, precision: usize) -> String {
+    let trim = |text: &str| match text.contains('.') {
+        true => text.trim_end_matches('0').trim_end_matches('.').to_string(),
+        false => text.to_string(),
+    };
+    let text = format!("{x:.*e}", precision - 1);
+    let Some((digits, power)) = text.split_once('e') else { return text };
+    match power.parse::<i32>().unwrap() {
+        power if power < -4 || power >= precision as i32 => {
+            format!("{}e{}{:02}", trim(digits), if power < 0 { '-' } else { '+' }, power.abs())
+        }
+        power => trim(&format!("{x:.*}", (precision as i32 - 1 - power) as usize)),
+    }
+}
+
+#[test]
+fn print_writes_numbers_like_c() {
+    let src = "fn show(x: f64) { print(x, -x, x as f32); }
+        fn main() {
+            let mut x = 1e-310;
+            while x < 1e300 { show(x); x *= 1.0371; }
+            for i in 0..4000 { show(i as f64 * 0.125 + 1234567.0); show(i as f64 / 1000.0); }
+            let mut n: usize = 1;
+            for i in 0..64 { print(n, n - 1, n as i64, -(n as i64), n as i32); n *= 2; }
+            n = 1;
+            for i in 0..20 { print(n, n - 1, n as i64, -(n as i64), n as i32); n *= 10; }
+        }";
+    let mut expected = String::new();
+    let mut show = |x: f64| {
+        expected += &format!("{} {} {}\n", general(x, 15), general(-x, 15), general(x as f32 as f64, 7));
+    };
+    let mut x = 1e-310;
+    while x < 1e300 {
+        show(x);
+        x *= 1.0371;
+    }
+    for i in 0..4000 {
+        show(i as f64 * 0.125 + 1234567.0);
+        show(i as f64 / 1000.0);
+    }
+    for n in (0..64).map(|i| 1u64 << i).chain((0..20).map(|i| 10u64.pow(i))) {
+        expected += &format!("{n} {} {} {} {}\n", n - 1, n as i64, (n as i64).wrapping_neg(), n as i32);
+    }
+    let text = printed(&apex("print_like_c", "run", src, &[]));
+    for (line, expected) in text.lines().zip(expected.lines()) {
+        assert_eq!(line, expected);
+    }
+    assert_eq!(text.len(), expected.len());
+}
+
+#[test]
+fn print_writes_text_of_any_length() {
+    // More than the buffer holds, exactly as much, one less, and what fills it up bit by bit.
+    for len in [70000, 65536, 65535, 1000] {
+        let long = "x".repeat(len);
+        let src = format!("fn main() {{ for i in 0..200 {{ print(i, \"{long}\", 0.5); print(\"\"); }} }}");
+        let expected: String = (0..200).map(|i| format!("{i} {long} 0.5\n\n")).collect();
+        assert!(printed(&apex(&format!("print_long_{len}"), "run", &src, &[])) == expected, "{len}");
+    }
+}
+
 /// What a program prints, with `\n` at the end of each line on all systems.
 #[track_caller]
 fn printed(output: &Output) -> String {
@@ -564,6 +626,8 @@ fn equal_strings_share_one_constant() {
         r#"struct S { s: str } comptime let C = S { s: "same" }; fn borrow(s: &S) { print(s.s); }
            fn f() { print("same", 1); print("same"); print("say \"hi\"\n"); borrow(&C); } fn g() -> str { return "same"; }"#,
     );
+    // Windows ends lines with two characters.
+    let ir = ir.replace(r#"[11 x i8] c"say \22hi\22\0D\0A"#, r#"[10 x i8] c"say \22hi\22\0A"#);
     let constants: Vec<_> = ir.lines().filter(|l| l.starts_with("@apx.string.")).collect();
     assert_eq!(
         constants,
@@ -572,7 +636,7 @@ fn equal_strings_share_one_constant() {
             r#"@apx.string.1 = private unnamed_addr constant [10 x i8] c"say \22hi\22\0A\00""#,
         ]
     );
-    assert!(ir.contains(r#"constant [9 x i8] c"%s %lld\0A\00""#) && ir.contains("%S { ptr @apx.string.0 }"), "{ir}");
+    assert!(ir.contains("%S { ptr @apx.string.0 }"), "{ir}");
     // Known while compiling, so there is no call left.
     let ir = llvm("text_known", r#"comptime fn same(s: str) -> str { return s; } fn f() { print(same("a")); }"#);
     assert!(!ir.contains("call ptr @apx.same("), "{ir}");

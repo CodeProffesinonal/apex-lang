@@ -163,7 +163,7 @@ fn string(s: &str, start: usize, errors: &mut Vec<Diagnostic>) -> usize {
     while let Some((i, c)) = chars.next() {
         match c {
             '"' => return i + 1,
-            // The end of a string in C, so `printf` would silently leave out the rest.
+            // The end of a string in C, so `print` would silently leave out the rest.
             '\0' => error(i, i + 1, "a string cannot contain a zero byte".into()),
             '\\' => {
                 if let Some((at, c)) = chars.next()

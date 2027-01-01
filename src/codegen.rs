@@ -28,9 +28,11 @@ use crate::ir::*;
 /// What differs between operating systems. LLVM drops the parts that a program does not use.
 const SYSTEM: &str = if cfg!(windows) { include_str!("runtime/windows.ll") } else { include_str!("runtime/linux.ll") };
 
+/// How lines end in what a program prints.
+const NEW_LINE: &str = if cfg!(windows) { "\r\n" } else { "\n" };
+
 // Functions are named `@apx.<name>`. The second dot keeps these helpers apart from any name a program can use.
 const RUNTIME: &str = r#"
-declare i32 @printf(ptr, ...)
 declare void @exit(i32) noreturn
 declare noalias ptr @calloc(i64, i64)
 declare void @free(ptr)
@@ -41,6 +43,8 @@ declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
 @apx.rt.no_memory = private constant [22 x i8] c"error: out of memory\0A\00"
 
 @apx.rt.failing = internal global i8 0
+; A parallel loop is running.
+@apx.rt.busy = internal global i8 0
 
 ; Prints a message to stderr and stops the program with exit code 101. When several threads fail, the first one reports.
 define internal void @apx.rt.fail(ptr %message, i64 %a, i64 %b) cold noinline noreturn {
@@ -52,6 +56,7 @@ wait:
   br label %wait
 report:
   call void @apx.os.complain(ptr %message, i64 %a, i64 %b)
+  call void @apx.print.finish()
   call void @exit(i32 101)
   unreachable
 }
@@ -115,7 +120,6 @@ declare void @llvm.x86.sse2.pause()
 @apx.rt.body = internal global ptr null, align 64
 @apx.rt.context = internal global ptr null
 @apx.rt.started = internal global i8 0
-@apx.rt.busy = internal global i8 0
 
 ; Runs `%body(%context, chunk)` for all `%chunks`, 64 or 256. Inside another parallel loop, simply one after the other.
 define internal void @apx.rt.parallel(ptr %body, ptr %context, i64 %chunks) noinline {
@@ -417,6 +421,7 @@ pub fn generate(module: &TypedModule, path: &str, src: &str) -> Code {
     declarations(module, &mut output, &mut out);
     out += SYSTEM;
     out += RUNTIME;
+    out += include_str!("runtime/print.ll");
     if output.uses_math {
         // LLVM would drop the unused functions before it gets to the loops.
         out += include_str!("runtime/math.ll");
@@ -437,8 +442,8 @@ pub fn generate(module: &TypedModule, path: &str, src: &str) -> Code {
             out += "  call void @apx.os.utf8()\n";
         }
         out += match main.ret.base {
-            Base::Nothing => "  call void @apx.main()\n  ret i32 0\n}\n",
-            _ => "  %code = call i32 @apx.main()\n  ret i32 %code\n}\n",
+            Base::Nothing => "  call void @apx.main()\n  call void @apx.print.finish()\n  ret i32 0\n}\n",
+            _ => "  %code = call i32 @apx.main()\n  call void @apx.print.finish()\n  ret i32 %code\n}\n",
         };
     }
     out += METADATA;
@@ -747,7 +752,7 @@ struct Output<'m> {
     next_printer: usize,
     path: &'m str,
     src: &'m str,
-    /// Messages and formats for `printf`, as global constants.
+    /// Error messages and string literals, as global constants.
     texts: String,
     next_text: usize,
     /// Names of the constants with string literals. They are in `texts` as well.
@@ -806,7 +811,7 @@ impl<'m> Output<'m> {
         let next = self.strings.len();
         let name = self.strings.entry(text.clone()).or_insert_with(|| {
             let name = format!("@apx.string.{next}");
-            self.texts += &text_constant(&name, text);
+            self.texts += &text_constant(&name, &text.replace('\n', NEW_LINE));
             name
         });
         name.clone()
@@ -2018,30 +2023,12 @@ impl<'w, 'm> Writer<'w, 'm> {
                 self.value(&format!("call {ty} @{from}.{name}.{bits}({})", args.join(", ")))
             }
             TypedExprKind::Print(args) => {
-                let mut formats = Vec::new();
-                let mut values = Vec::new();
-                for x in args {
-                    let value = self.expr(x);
-                    // C passes every number to `printf` as 64 bits. As many digits as the type can be trusted for.
-                    let (format, wide) = match x.ty.base {
-                        Base::Bool => ("%s", Base::Bool),
-                        Base::Str => ("%s", Base::Str),
-                        Base::F32 => ("%.7g", Base::F64),
-                        Base::F64 => ("%.15g", Base::F64),
-                        Base::Usize => ("%llu", Base::Usize),
-                        _ => ("%lld", Base::I64),
-                    };
-                    let wide = Ty::value(wide);
-                    values.push((self.cast(&value, x.ty, wide), wide));
-                    formats.push(format);
-                }
-                // One call for the whole line, so lines from different threads do not mix.
-                let format = self.output.text(&(formats.join(" ") + "\n"));
+                let values: Vec<_> = args.iter().map(|x| (self.expr(x), x.ty)).collect();
                 if self.output.device {
-                    self.device_print(&format, &values);
+                    self.device_print(&values);
                 } else {
-                    let call = self.printf(&format, &values);
-                    self.out += &call;
+                    let code = self.print(&values);
+                    self.out += &code;
                 }
                 String::new()
             }
@@ -2064,26 +2051,35 @@ impl<'w, 'm> Writer<'w, 'm> {
         }
     }
 
-    /// Code that prints one line. `values` are 64 bits wide, like the address of a `str`, or `bool`s.
-    fn printf(&mut self, format: &str, values: &[(String, Ty)]) -> String {
-        let mut code = String::new();
-        let mut operands = String::new();
-        for (value, ty) in values {
-            if *ty == Ty::BOOL {
-                self.next_name += 1;
-                let word = format!("%t{}", self.next_name);
-                writeln!(code, "  {word} = select i1 {value}, ptr @apx.rt.true, ptr @apx.rt.false").unwrap();
-                write!(operands, ", ptr {word}").unwrap();
-            } else {
-                write!(operands, ", {} {value}", self.value_type(*ty)).unwrap();
-            }
+    /// Code that prints one line, with `runtime/print.ll`.
+    fn print(&mut self, values: &[(String, Ty)]) -> String {
+        let before = std::mem::take(&mut self.out);
+        self.line("call void @apx.print.begin()");
+        for (i, (value, ty)) in values.iter().enumerate() {
+            // A space or the end of the line. As many digits as the type can be trusted for.
+            let after = match i + 1 < values.len() {
+                true => 32,
+                false => NEW_LINE.bytes().rev().fold(0, |all, b| all << 8 | b as u16),
+            };
+            let (function, operands) = match ty.base {
+                Base::Bool => {
+                    let word = self.value(&format!("select i1 {value}, ptr @apx.rt.true, ptr @apx.rt.false"));
+                    ("text", format!("ptr {word}"))
+                }
+                Base::Str => ("text", format!("ptr {value}")),
+                Base::F32 => ("float", format!("double {}, i64 7", self.cast(value, *ty, Ty::value(Base::F64)))),
+                Base::F64 => ("float", format!("double {value}, i64 15")),
+                Base::Usize => ("usize", format!("i64 {value}")),
+                _ => ("i64", format!("i64 {}", self.cast(value, *ty, Ty::value(Base::I64)))),
+            };
+            self.line(&format!("call void @apx.print.{function}({operands}, i16 {after})"));
         }
-        writeln!(code, "  call i32 (ptr, ...) @printf(ptr {format}{operands})").unwrap();
-        code
+        self.line("call void @apx.print.end()");
+        std::mem::replace(&mut self.out, before)
     }
 
     /// Leaves the number of a function and the values it should print in a buffer that the CPU reads after the loop.
-    fn device_print(&mut self, format: &str, values: &[(String, Ty)]) {
+    fn device_print(&mut self, values: &[(String, Ty)]) {
         self.output.needs.careful = true;
         let id = self.output.next_printer;
         self.output.next_printer += 1;
@@ -2110,7 +2106,7 @@ impl<'w, 'm> Writer<'w, 'm> {
         }
         self.jump(&end);
         self.start_block(end);
-        printer += &self.printf(format, &loaded);
+        printer += &self.print(&loaded);
         writeln!(
             self.output.printers,
             "\ndefine internal i64 @apx.gpu.printer.{id}(ptr %line) {{\n{printer}  ret i64 {bytes}\n}}"

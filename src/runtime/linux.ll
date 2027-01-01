@@ -2,6 +2,8 @@
 ; ---- What the runtime needs from Linux on x86-64. `windows.ll` defines the same functions. ----
 
 declare i32 @dprintf(i32, ptr, ...)
+declare i64 @fwrite(ptr, i64, i64, ptr)
+declare i32 @isatty(i32)
 declare i32 @pause()
 declare i64 @syscall(i64, ...)
 declare i32 @pthread_create(ptr, ptr, ptr, ptr)
@@ -19,6 +21,22 @@ declare ptr @dlsym(ptr, ptr)
 define internal void @apx.os.complain(ptr %message, i64 %a, i64 %b) {
   %written = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr %message, i64 %a, i64 %b)
   ret void
+}
+
+@stdout = external global ptr
+
+; Writes to stdout.
+define internal void @apx.os.write(ptr %text, i64 %bytes) {
+  %stdout = load ptr, ptr @stdout
+  %written = call i64 @fwrite(ptr %text, i64 1, i64 %bytes, ptr %stdout)
+  ret void
+}
+
+; Whether someone may be watching stdout.
+define internal i1 @apx.os.terminal() {
+  %device = call i32 @isatty(i32 1)
+  %terminal = icmp ne i32 %device, 0
+  ret i1 %terminal
 }
 
 ; Linux always uses UTF-8.

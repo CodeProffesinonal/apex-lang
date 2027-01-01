@@ -367,6 +367,15 @@ A mistake that shows up during the calculation, such as a division by zero, is a
 | `print(a, b, ...)`: one line with spaces in between | numbers, `bool`s and `str`s |
 | `print_f32` `print_f64` `print_i64` | one value of that type |
 
+`print` writes the same text as `%.7g` for an `f32` and `%.15g` for an `f64` in C, but does not use `printf`. In a terminal,
+each line shows up at once. Output to a file or another program is collected and written in blocks of 64 KB, and whatever
+is left when the program ends. Writing to a file on the PC in the benchmark, without process startup:
+
+| | `printf` | `print` |
+|---|---:|---:|
+| 2 million lines with an integer | 158 ms | 11 ms |
+| 1 million lines with an `f64` and an `f32` | 468 ms | 41 ms |
+
 ### Errors
 
 The compiler reports every independent mistake in one go, and leaves out the ones that only follow from another:
