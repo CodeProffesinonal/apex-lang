@@ -113,6 +113,68 @@ fn ordinary_loops_stay_exact_and_checked() {
 }
 
 #[test]
+fn loops_that_stay_in_range_need_no_checks() {
+    let out = temp("asm_in_range.s");
+    let src = "struct C { now: i32, next: i32 }
+        fn step(c: &mut soa[C], w: usize, h: usize) {
+            for y in 1..h - 1 { for x in 1..w - 1 {
+                let at = y * w + x; let n = c[at - 1].now + c[at + 1].now;
+                if n == 3 || n == 2 && c[at - w].now == 1 { c[at + w].next = n; }
+            } }
+        }";
+    assert!(apex("asm_in_range", "emit-asm", src, &["-o", out.to_str().unwrap()]).status.success());
+    let assembly = std::fs::read_to_string(out).unwrap();
+    let step = function(&assembly, "\napx.step:", "-- End function");
+    assert!(step.contains("%ymm") && step.contains("apx.rt.fail"), "{step}");
+
+    // Everything before the mistake still happens, and only what really goes wrong is one.
+    for (i, (body, printed, index)) in [
+        ("for i in 0..9 { print(i); if i > 2 { ps[i * 2].x = 1; } }", "0 1 2 3 4 5", "10"),
+        ("for i in 0..9 { if i > 0 { ps[i - 1].x = 1; } } for i in 0..9 { ps[8 - i].x += 1; } print(ps[0].x); ps[n].x = 1;", "2", "10"),
+        ("let mut k: usize = 0; for i in 0..4 { print(k); ps[k].x = 1; k += 4; }", "0 4 8 12", "12"),
+        ("let mut k: usize = 0; for i in 0..4 { let j = k + i; print(j); ps[j].x = 1; grow(&mut k); }", "0 8 16", "16"),
+        // First and last are in range, but not what lies between them.
+        ("for i in 0..3 { print(i); ps[i * 9223372036854775808].x = 1; }", "0 1", "9223372036854775808"),
+        ("for i in 0..5 { let c = i as i32 * 1073741824; print(c); ps[c as usize].x = 1; }", "0 1073741824", "1073741824"),
+        ("for i in -1 as i32..3 { print(i); ps[i as usize].x = 1; }", "-1", "18446744073709551615"),
+        ("for i in 5..2 { ps[i * 100].x = 1; } for i in n..n { ps[i].x = 1; } print(n); ps[n].x = 1;", "10", "10"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let src = format!(
+            "struct P {{ x: i32 }} fn grow(k: &mut usize) {{ *k += 7; }}
+             fn main() {{ let mut ps = soa[P; 10]; let mut n: usize = 9; n += 1; {body} }}"
+        );
+        let output = apex(&format!("in_range_{i}"), "run", &src, &[]);
+        let lines = String::from_utf8_lossy(&output.stdout).split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!((lines.as_str(), output.status.code()), (*printed, Some(101)), "{body}");
+        assert!(stderr(&output).contains(&format!("index {index} is out of range for length 10")), "{body}");
+    }
+}
+
+#[test]
+fn small_soas_need_no_allocation() {
+    let src = "struct T { a: i32, b: f64 }
+        fn scratch(k: usize) -> i32 {
+            let mut sum = 0;
+            for r in 0..3 { let mut t = soa[T; 8]; sum += t[k].a; t[k].a = 7; sum += t[k].a; }
+            return sum;
+        }
+        fn large() -> i32 { let t = soa[T; 5000]; return t[9].a; }
+        fn deep(n: i32) -> i32 { let mut t = soa[T; 8]; t[0].a = n; if n > 0 { t[0].a += deep(n - 1); } return t[0].a; }
+        fn main() -> i32 { return scratch(3) + large() + deep(100); }";
+    let ir = llvm("small_soas_ir", src);
+    // Recursion would run out of stack.
+    for (name, allocates) in [("scratch", false), ("large", true), ("deep", true)] {
+        let f = function(&ir, &format!("@apx.{name}("), "\n}");
+        assert_eq!(f.contains("@apx.rt.alloc"), allocates, "{f}");
+    }
+    // A new one is always empty.
+    assert_eq!(run("small_soas", src), 21 + 5050);
+}
+
+#[test]
 fn simd_loops_become_vector_instructions() {
     let assembly = |name: &str, src: &str| {
         let out = temp(&format!("{name}.s"));
@@ -125,30 +187,75 @@ fn simd_loops_become_vector_instructions() {
         assert!(simd.lines().any(|l| l.contains(instruction) && l.contains("%ymm")), "no {instruction} in\n{simd}");
     }
     let exact = assembly("asm_exact", &SAMPLE.replace("simd for", "for"));
-    assert!(!exact.contains("vfmadd") && !exact.contains("%ymm"), "{exact}");
+    assert!(!exact.contains("vfmadd"), "{exact}");
 }
 
 #[test]
-fn math_in_simd_loops_becomes_vector_instructions() {
+fn ordinary_loops_add_in_order() {
+    let src = "struct P { x: f32, y: f64 }
+        fn sums(ps: &soa[P], n: usize) {
+            let mut s: f32 = 0.0; let mut t = 0.0; let mut u: f32 = 1.0;
+            for i in 0..n { s += sqrt(ps[i].x) / (ps[i].x + 0.3); t += sqrt(ps[i].y) / (ps[i].y + 0.3); }
+            for p in ps { u -= sqrt(p.x) * 0.7 + p.x; }
+            print(s as f64, t, u as f64);
+        }
+        fn main() {
+            let mut ps = soa[P; 10007];
+            for i in 0..ps.len { ps[i].x = (i * 7919 % 1013) as f32 * 0.37; ps[i].y = (i * 7919 % 1013) as f64 * 0.37; }
+            sums(&ps, 10007);
+        }";
+    let (mut s, mut t, mut u) = (0f32, 0f64, 1f32);
+    for i in 0..10007 {
+        let (x, y) = ((i * 7919 % 1013) as f32 * 0.37, (i * 7919 % 1013) as f64 * 0.37);
+        s += x.sqrt() / (x + 0.3);
+        t += y.sqrt() / (y + 0.3);
+        u -= x.sqrt() * 0.7 + x;
+    }
+    let output = apex("sums_in_order", "run", src, &[]);
+    let text = String::from_utf8(output.stdout).unwrap();
+    let printed: Vec<f64> = text.split_whitespace().map(|n| n.parse().unwrap()).collect();
+    // 15 digits are enough to tell any two `f32` apart.
+    assert_eq!((printed[0] as f32, printed[2] as f32), (s, u));
+    assert!((printed[1] - t).abs() <= t * 1e-15, "{} {t}", printed[1]);
+
+    // The square roots and divisions are still done for several passes at once.
+    let out = temp("asm_in_order.s");
+    assert!(apex("asm_in_order", "emit-asm", src, &["-o", out.to_str().unwrap()]).status.success());
+    let assembly = std::fs::read_to_string(out).unwrap();
+    let sums = function(&assembly, "\napx.sums:", "-- End function");
+    assert!(sums.contains("vdivps") && sums.contains("vdivpd") && sums.contains("%ymm"), "{sums}");
+}
+
+#[test]
+fn math_in_loops_becomes_vector_instructions() {
     let out = temp("asm_math.s");
     let src = "struct P { x: f32, y: f64 }
         fn wave(x: f32) -> f32 { if x > 1.0 { return sin(x) * exp(-x); } return pow(x, 0.3) + ln(x) + cos(x); }
         fn inner(x: f32) -> f32 { return wave(x) * 2.0; }
         fn plain(x: f32) -> f32 { return sin(x); }
+        fn ordinary(ps: &mut soa[P], n: usize) -> f64 {
+            let mut sum = 0.0;
+            for i in 0..n { ps[i].x = inner(ps[i].x); sum += exp(ps[i].y); }
+            return sum;
+        }
+        fn chain(ps: &mut soa[P]) { for i in 1..ps.len { ps[i].x = sin(ps[i - 1].x) + pow(ps[i].x, 2.0); } }
         fn short(ps: &mut soa[P]) { simd for p in ps { p.x = inner(p.x); } }
         fn long(ps: &mut soa[P]) { simd for p in ps { p.y = sin(p.y) + cos(p.y) + exp(p.y) + ln(p.y) + pow(p.y, 0.3); } }";
     let output = apex("asm_math", "emit-asm", src, &["-o", out.to_str().unwrap()]);
     assert!(output.status.success() && stderr(&output).is_empty(), "{}", stderr(&output));
     let assembly = std::fs::read_to_string(out).unwrap();
-    for name in ["short", "long"] {
+    for name in ["short", "long", "ordinary"] {
         let f = function(&assembly, &format!("\napx.{name}:"), "-- End function");
         assert!(f.lines().any(|l| l.contains("vfmadd") && l.contains("pd") && l.contains("%ymm")), "{f}");
         // Only for angles above 2^40.
-        assert!(f.lines().filter(|l| l.contains("\tcall")).all(|l| l.contains("apx.rt.far")), "{f}");
+        let other = |l: &&str| l.contains("\tcall") && !l.contains("apx.rt.fa");
+        assert!(!f.lines().any(|l| other(&l)), "{f}");
     }
-    // One number at a time is the C library's job.
-    let plain = function(&assembly, "\napx.plain:", "-- End function");
-    assert!(plain.contains("sinf") && !plain.contains("vfmadd"), "{plain}");
+    // One number at a time is the C library's job, except for squares.
+    for name in ["plain", "chain"] {
+        let f = function(&assembly, &format!("\napx.{name}:"), "-- End function");
+        assert!(f.contains("sinf") && !f.contains("vfmadd") && !f.contains("powf"), "{f}");
+    }
 }
 
 #[test]
@@ -646,6 +753,25 @@ fn long_parallel_loops_also_get_the_slow_cores() {
 }
 
 #[test]
+fn parallel_loops_around_others_are_cut_finer() {
+    let src = "struct P { n: usize } struct S { n: usize }
+        fn main() -> i32 {
+            let mut sizes = soa[S; 9]; let mut wrong = 0;
+            for i in 0..8 { sizes[i].n = 1 << i * 2; } sizes[7].n = 1023; sizes[8].n = 5000;
+            for k in 0..sizes.len {
+                let n = sizes[k].n; let mut ps = soa[P; 5000]; let mut total: usize = 0;
+                parallel for i in 0..n { for r in 0..3 { ps[i].n += i + r; total += 1; } }
+                if total != n * 3 { wrong += 1; }
+                for i in 0..ps.len { if ps[i].n != once(i, n) * (i * 3 + 3) { wrong += 1; } }
+            }
+            return wrong;
+        }
+        fn once(i: usize, n: usize) -> usize { if i < n { return 1; } return 0; }";
+    assert_eq!(run("finer", src), 0);
+    assert!(llvm("finer_ir", src).contains(", i64 256, i64 64\n"));
+}
+
+#[test]
 fn loops_inside_simd_loops_run_in_batches() {
     // Around the batch size, the 1,024 passes that a last batch may just miss, and both ways to cut chunks.
     let setup = "let mut right = true; let mut chained = true; let mut sums = true; let mut signed = true;
@@ -1003,6 +1129,29 @@ fn gpu_loops_only_copy_what_they_have_to() {
 }
 
 #[test]
+fn powers_with_an_instruction_need_no_function() {
+    let src = "struct P { x: f64, a: f64, b: f64, c: f64, d: f64 } comptime let TWO: f64 = 2.0;
+        fn main() {
+            let mut ps = soa[P; 5000]; let mut wrong = 0;
+            for i in 0..ps.len { ps[i].x = i as f64 * 0.37 - 5.0; } ps[7].x = -1.0 / 0.0; ps[8].x = -0.0;
+            LOOP p in &mut ps { p.a = pow(p.x, TWO); p.b = pow(p.x, 1.0); p.c = pow(p.x, -1.0); p.d = pow(p.x, 0.5); }
+            for p in &ps {
+                if p.a != p.x * p.x || p.b != p.x || p.c != 1.0 / p.x { wrong += 1; }
+                if p.x < 0.0 && p.x > -1000.0 { if p.d == p.d { wrong += 1; } } else if p.d != sqrt(abs(p.x)) { wrong += 1; }
+            }
+            print(wrong, 1.0 / ps[8].d > 0.0);
+        }";
+    for each in ["for", "simd for", "gpu for"] {
+        let (name, src) = (format!("powers_{}", each.replace(' ', "_")), src.replace("LOOP", each));
+        for output in on_gpu_and_cpu(&name, &src) {
+            assert_eq!((stderr(&output), String::from_utf8_lossy(&output.stdout).trim()), (String::new(), "0 true"));
+        }
+        let ir = llvm(&name, &src);
+        assert!(ir.contains("call double @llvm.pow.f64(") && !ir.contains("call double @apx.rt.pow.f64("), "{ir}");
+    }
+}
+
+#[test]
 fn math_for_gpus_and_vectors_agrees_with_the_c_library() {
     let src = "struct V { x: f64, y: f64, sin: f64, cos: f64, exp: f64, ln: f64, pow: f64, rem: f64,
             s: f32, c: f32, e: f32, l: f32, p: f32, r: f32 }
@@ -1049,7 +1198,7 @@ fn math_for_gpus_and_vectors_agrees_with_the_c_library() {
             }
             print(wrong);
         }";
-    // Without a `simd for`, the CPU's version of the loop calls the C library.
+    // One at a time, the CPU calls the C library.
     let all = &src[src.find("fn all").unwrap()..src.find("fn close(").unwrap()];
     let src = src.replace("fn main", &(all.replace("fn all", "fn one") + "fn main"));
     let [gpu, cpu] = ["gpu for", "gpu simd for"].map(|each| {

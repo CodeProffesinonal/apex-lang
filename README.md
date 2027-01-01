@@ -136,10 +136,15 @@ and a `gpu for` cannot use one.
 Every operation has a defined result. Integers wrap around, float-to-integer casts stop at the nearest limit, and a bad
 index or an integer division by zero ends the program with a message and exit code 101.
 
+Checking indexes costs little: an ordinary `for` without another loop inside looks at the first and the last one before
+it starts. If they and everything between them are in range, as with `grid[y * width + x]`, it runs without checks.
+
 ### `soa` and borrows
 
 A `soa` is created in a `let` and passed around as a borrow. There can be any number of `&` borrows, or one `&mut`. A
 borrow lasts until the end of its block, and borrowing one part of a variable borrows all of it.
+
+Small `soa`s, up to 4 KB in total for each function, need no memory allocation, unless the function can call itself.
 
 ```rust
 struct Point {
@@ -246,8 +251,9 @@ fn forces(bodies: &soa[Body], out: &mut soa[Body]) {
 }
 ```
 
-- Work is always cut into the same 64 pieces (256 for a `parallel simd for` with rounds inside) and added up in the same
-  order, so results do not depend on the number of cores.
+- Work is always cut into the same 64 pieces and added up in the same order, so results do not depend on the number of
+  cores. With another loop inside, and 256 passes or more, there are 256 pieces, because passes then often differ in
+  length.
 - Starting a loop takes about 2 microseconds, so very short loops are faster without `parallel`.
 - On a CPU with fast and slow cores, the slow ones join once a loop has run for about 50 microseconds. In short
   loops they only get in the way: with one parallel loop for each step, the benchmark above was slower with them than on

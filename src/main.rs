@@ -7,6 +7,7 @@ mod ir;
 mod lexer;
 mod parser;
 mod sema;
+mod vector;
 
 use std::io::{Error, ErrorKind, Result, Write};
 use std::process::{Command, ExitCode, Stdio};
@@ -112,9 +113,15 @@ fn embed_gpu(mut code: codegen::Code) -> Result<String> {
     Ok(code.embed(&String::from_utf8_lossy(&ptx)))
 }
 
+/// Lets LLVM calculate what a loop adds up for several passes at once, while it still adds in the same order.
+const IN_ORDER: &str = "-force-ordered-reductions=true";
+
 /// Compiles `source` for this CPU, to a program or to assembly.
 fn clang(program: &str, language: &str, source: &str, out: &str, assembly: bool) -> Result<()> {
     let mut args = vec!["-march=native", "-x", language, "-", "-o", out];
+    if language == "ir" {
+        args.extend(["-mllvm", IN_ORDER]);
+    }
     match assembly {
         true => args.push("-S"),
         // Windows finds its libraries by itself.
@@ -131,13 +138,19 @@ fn run_clang(program: &str, args: &[&str], source: &str) -> Result<Vec<u8>> {
     for path in [program.to_string(), format!(r"C:\Program Files\LLVM\bin\{program}.exe")] {
         let mut command = Command::new(path);
         command.args(["-O3", "-Wno-override-module"]).args(args);
-        let mut child = match command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn() {
+        let mut child = match command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
             child => child?,
         };
         // Closes the pipe when done. If clang quits early, its own message says more than a broken pipe would.
         let written = child.stdin.take().expect("stdin is piped").write_all(source.as_bytes());
         let output = child.wait_with_output()?;
+        let messages = String::from_utf8_lossy(&output.stderr);
+        // Options for LLVM itself can disappear in any version. The program only gets slower without this one.
+        if let Some(at) = args.iter().position(|arg| *arg == IN_ORDER && messages.contains(IN_ORDER)) {
+            return run_clang(program, &[&args[..at - 1], &args[at + 1..]].concat(), source);
+        }
+        eprint!("{messages}");
         if !output.status.success() {
             return Err(Error::other(format!("{program} could not compile the generated code")));
         }

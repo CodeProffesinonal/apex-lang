@@ -120,8 +120,10 @@ pub struct TypedFunction<'src> {
     pub ret: Ty,
     pub locals: Vec<Local<'src>>,
     pub body: Vec<TypedStmt>,
-    /// A `simd for` calls this, directly or through other functions.
+    /// A loop that becomes vector code calls this, directly or through other functions.
     pub in_simd: bool,
+    /// Calls itself, or something that does.
+    pub recursive: bool,
 }
 
 /// Pointer attributes the borrow checker has proven for every caller.
@@ -179,6 +181,8 @@ pub enum TypedStmt {
         parallel: Option<Vec<LocalId>>,
         /// `gpu for`, which is also `parallel` for when there is no GPU.
         gpu: bool,
+        /// Not `simd`, but LLVM can probably turn it into vector code, and there is math that gains from it.
+        vector: bool,
     },
     Break,
     Continue,
@@ -187,27 +191,40 @@ pub enum TypedStmt {
 impl TypedStmt {
     /// Whether this can start a `gpu for`, by itself or in one of the functions marked in `starters`.
     pub fn starts_gpu(&self, starters: &[bool]) -> bool {
-        let expr = |e: &TypedExpr| e.starts_gpu(starters);
-        let any = |stmts: &[TypedStmt]| stmts.iter().any(|s| s.starts_gpu(starters));
+        self.reaches(|s| matches!(s, TypedStmt::For { gpu: true, .. }), starters)
+    }
+
+    /// Whether this can run a loop, by itself or in one of the functions marked in `loopers`.
+    pub fn has_loop(&self, loopers: &[bool]) -> bool {
+        self.reaches(|s| matches!(s, TypedStmt::For { .. } | TypedStmt::While { .. }), loopers)
+    }
+
+    /// Whether this or something inside is `wanted`, or calls one of the `marked` functions.
+    fn reaches(&self, wanted: fn(&TypedStmt) -> bool, marked: &[bool]) -> bool {
+        let expr = |e: &TypedExpr| e.calls(marked);
+        let any = |stmts: &[TypedStmt]| stmts.iter().any(|s| s.reaches(wanted, marked));
+        if wanted(self) {
+            return true;
+        }
         match self {
             TypedStmt::Let { value, .. } | TypedStmt::Expr(value) => expr(value),
-            TypedStmt::Assign { target, value, .. } => expr(value) || target.starts_gpu(starters),
+            TypedStmt::Assign { target, value, .. } => expr(value) || target.calls(marked),
             TypedStmt::Return(value) => value.as_ref().is_some_and(expr),
             TypedStmt::If { cond, then, otherwise } => expr(cond) || any(then) || any(otherwise),
             TypedStmt::While { cond, body } => expr(cond) || any(body),
-            TypedStmt::For { start, end, body, gpu, .. } => *gpu || expr(start) || expr(end) || any(body),
+            TypedStmt::For { start, end, body, .. } => expr(start) || expr(end) || any(body),
             TypedStmt::Break | TypedStmt::Continue => false,
         }
     }
 }
 
 impl TypedExpr {
-    fn starts_gpu(&self, starters: &[bool]) -> bool {
-        let expr = |e: &TypedExpr| e.starts_gpu(starters);
+    fn calls(&self, marked: &[bool]) -> bool {
+        let expr = |e: &TypedExpr| e.calls(marked);
         match &self.kind {
-            TypedExprKind::Call(id, args) => starters[*id] || args.iter().any(expr),
+            TypedExprKind::Call(id, args) => marked[*id] || args.iter().any(expr),
             TypedExprKind::Load(place) | TypedExprKind::Borrow(place) | TypedExprKind::SoaLen(place) => {
-                place.starts_gpu(starters)
+                place.calls(marked)
             }
             TypedExprKind::Unary(_, x) | TypedExprKind::Cast(x) | TypedExprKind::FieldOf(x, _) => expr(x),
             TypedExprKind::Binary(_, l, r) => expr(l) || expr(r),
@@ -223,9 +240,9 @@ impl TypedExpr {
 }
 
 impl Place {
-    fn starts_gpu(&self, starters: &[bool]) -> bool {
+    fn calls(&self, marked: &[bool]) -> bool {
         self.path.iter().any(|step| match step {
-            Step::Element(index) | Step::Column { index, .. } => index.starts_gpu(starters),
+            Step::Element(index) | Step::Column { index, .. } => index.calls(marked),
             Step::Deref | Step::Field(_) => false,
         })
     }
@@ -315,6 +332,18 @@ impl Math {
             Math::Pow | Math::Min | Math::Max => 2,
             Math::Fma => 3,
             _ => 1,
+        }
+    }
+
+    /// Whether this is a call to the C library, or something from `runtime/math.ll`. LLVM has instructions for the others,
+    /// also for `pow` with these exponents.
+    pub fn is_slow(self, args: &[TypedExpr]) -> bool {
+        let number = |e: &TypedExpr| if let TypedExprKind::Float(n) = e.kind { Some(n) } else { None };
+        match (self, args) {
+            (Math::Sin | Math::Cos | Math::Exp | Math::Ln, _) => true,
+            (Math::Pow, [_, TypedExpr { kind: TypedExprKind::Unary(UnaryOp::Neg, x), .. }]) => number(x) != Some(1.0),
+            (Math::Pow, args) => !number(&args[1]).is_some_and(|n| [2.0, 1.0, -1.0, 0.5].contains(&n)),
+            _ => false,
         }
     }
 

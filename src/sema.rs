@@ -8,6 +8,7 @@ use crate::ast::{self, *};
 use crate::comptime::{self, Value};
 use crate::diagnostics::{Diagnostic, Span};
 use crate::ir::{Constant, *};
+use crate::vector::Callees;
 
 /// `Err(None)` means that the cause has been reported already.
 pub type Result<T> = std::result::Result<T, Option<Diagnostic>>;
@@ -73,13 +74,6 @@ pub fn check<'src>(program: &Program<'src>) -> std::result::Result<TypedModule<'
             globals.report(err::<()>(span, format!("`{name}` cannot run inside a `simd for`: {why}")));
         }
     }
-    let mut in_simd = vec![false; bodies.len()];
-    let mut called: Vec<_> = bodies.iter().flat_map(|body| &body.facts.simd_calls).map(|&(callee, _)| callee).collect();
-    while let Some(id) = called.pop() {
-        if !std::mem::replace(&mut in_simd[id], true) {
-            called.extend(&bodies[id].facts.calls);
-        }
-    }
     let uses_str = settle(bodies.len(), |id, uses| {
         let facts = &bodies[id].facts;
         facts.uses_str || facts.calls.iter().any(|&callee| uses[callee])
@@ -94,11 +88,27 @@ pub fn check<'src>(program: &Program<'src>) -> std::result::Result<TypedModule<'
 
     let structs = globals.structs;
     drop((globals.bodies, globals.constants));
-    let functions = bodies.into_iter().zip(in_simd).map(|(body, in_simd)| {
-        let function = Rc::into_inner(body).and_then(|body| Rc::into_inner(body.function));
-        TypedFunction { in_simd, ..function.expect("nothing else keeps it once checking is done") }
+    let uses_math = settle(bodies.len(), |id, uses| {
+        let facts = &bodies[id].facts;
+        facts.uses_math || facts.calls.iter().any(|&callee| uses[callee])
     });
-    Ok(TypedModule { structs, constants, functions: functions.collect() })
+    let finite = settle(bodies.len(), |id, finite| bodies[id].facts.calls.iter().all(|&callee| finite[callee]));
+    let unique = |body| Rc::into_inner(body).expect("nothing else keeps it once checking is done");
+    let (functions, facts): (Vec<_>, Vec<_>) =
+        bodies.into_iter().map(unique).map(|body| (body.function, body.facts)).unzip();
+    let mut functions: Vec<_> = functions.into_iter().map(|f| Rc::into_inner(f).expect("only in its `Body`")).collect();
+
+    functions.iter_mut().zip(finite).for_each(|(f, finite)| f.recursive = !finite);
+
+    let mut called: Vec<_> = facts.iter().flat_map(|facts| &facts.simd_calls).map(|&(callee, _)| callee).collect();
+    let callees = Callees { vectorizable, uses_math };
+    functions.iter_mut().for_each(|f| callees.mark(&mut f.body, &mut called));
+    while let Some(id) = called.pop() {
+        if !std::mem::replace(&mut functions[id].in_simd, true) {
+            called.extend(&facts[id].calls);
+        }
+    }
+    Ok(TypedModule { structs, constants, functions })
 }
 
 const NO_STR_ON_GPU: &str = "which cannot be used inside a `gpu for`; move it out of the loop, or use a `parallel for`";
@@ -281,7 +291,8 @@ impl<'src> Globals<'_, 'src> {
 
     fn run(&self, locals: Vec<Local<'src>>, body: Vec<TypedStmt>, ret: Ty, what: &str) -> Result<Value> {
         let params = Vec::new();
-        let function = TypedFunction { name: "", comptime: true, params, ret, locals, body, in_simd: false };
+        let function =
+            TypedFunction { name: "", comptime: true, params, ret, locals, body, in_simd: false, recursive: false };
         comptime::run(self, function).map_err(|e| {
             e.map(|e| Diagnostic { message: format!("cannot compute {what} at compile time: {}", e.message), ..e })
         })
@@ -600,6 +611,8 @@ struct Facts {
     /// Has a loop, a new `soa` or a `print`.
     not_vectorizable: bool,
     uses_str: bool,
+    /// Has math that `runtime/math.ll` can do.
+    uses_math: bool,
     calls: Vec<FunctionId>,
     simd_calls: Vec<(FunctionId, Span)>,
     gpu_calls: Vec<(FunctionId, Span)>,
@@ -665,6 +678,7 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
             locals: self.locals,
             body,
             in_simd: false,
+            recursive: false,
         };
         Ok((function, self.facts))
     }
@@ -1065,7 +1079,8 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
         let body = self.loop_body(body);
         self.scope.truncate(scope);
         if !(parallel || simd) {
-            return Ok(TypedStmt::For { index, start, end, body, simd, reductions: Vec::new(), parallel: None, gpu });
+            let (reductions, parallel) = (Vec::new(), None);
+            return Ok(TypedStmt::For { index, start, end, body, simd, reductions, parallel, gpu, vector: false });
         }
 
         let lanes = self.lanes.pop().expect("pushed above");
@@ -1085,7 +1100,7 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
             );
         }
         let parallel = parallel.then(|| lanes.captures.into_iter().collect());
-        Ok(TypedStmt::For { index, start, end, body, simd, reductions: lanes.reductions, parallel, gpu })
+        Ok(TypedStmt::For { index, start, end, body, simd, reductions: lanes.reductions, parallel, gpu, vector: false })
     }
 
     /// A loop that becomes a function has to be handed the outer variables it uses.
@@ -1467,6 +1482,7 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
         let others = args.iter().enumerate().filter(|(i, _)| *i != first);
         let mut operands = others.map(|(_, arg)| self.expr_of(arg, ty)).collect::<Result<Vec<_>>>()?;
         operands.insert(first, typed);
+        self.facts.uses_math |= function.is_slow(&operands);
         Ok(TypedExpr { kind: TypedExprKind::Math(function, operands), ty, span })
     }
 
