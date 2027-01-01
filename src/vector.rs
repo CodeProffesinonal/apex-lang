@@ -135,7 +135,13 @@ impl<'a> Passes<'a> {
                 args.iter().all(|arg| self.expr(arg))
             }
             TypedExprKind::Struct(fields) => fields.iter().all(|(_, value)| self.expr(value)),
-            TypedExprKind::Str(_) | TypedExprKind::Borrow(_) | TypedExprKind::Soa | TypedExprKind::Print(_) => false,
+            TypedExprKind::If(parts) => parts.iter().all(|part| self.expr(part)),
+            TypedExprKind::Str(_)
+            | TypedExprKind::Function(_)
+            | TypedExprKind::Borrow(_)
+            | TypedExprKind::Soa(_)
+            | TypedExprKind::Print(_)
+            | TypedExprKind::PrintTo(..) => false,
         }
     }
 
@@ -181,7 +187,7 @@ impl<'a> Passes<'a> {
 }
 
 /// The index, if this is an element of a `soa` or a field of one.
-fn element_index(place: &Place) -> Option<&TypedExpr> {
+pub fn element_index(place: &Place) -> Option<&TypedExpr> {
     match place.path.last() {
         Some(Step::Column { index, .. } | Step::Element(index)) => Some(index),
         _ => None,
@@ -197,18 +203,25 @@ fn share_column(a: &Place, b: &Place) -> bool {
 }
 
 fn same_index(a: &Place, b: &Place) -> bool {
-    fn same(a: &TypedExpr, b: &TypedExpr) -> bool {
-        match (&a.kind, &b.kind) {
-            (TypedExprKind::Int(a), TypedExprKind::Int(b)) => a == b,
-            (TypedExprKind::Load(a), TypedExprKind::Load(b)) | (TypedExprKind::SoaLen(a), TypedExprKind::SoaLen(b)) => {
-                a.root == b.root
-            }
-            (TypedExprKind::Cast(x), TypedExprKind::Cast(y)) => a.ty == b.ty && same(x, y),
-            (TypedExprKind::Binary(p, a, b), TypedExprKind::Binary(q, c, d)) => p == q && same(a, c) && same(b, d),
-            _ => false,
-        }
-    }
     element_index(a).zip(element_index(b)).is_some_and(|(a, b)| same(a, b))
+}
+
+/// Whether two integers are worked out in the same way, from numbers that are stored in the same place.
+pub fn same(a: &TypedExpr, b: &TypedExpr) -> bool {
+    match (&a.kind, &b.kind) {
+        (TypedExprKind::Int(a), TypedExprKind::Int(b)) => a == b,
+        (TypedExprKind::Load(a), TypedExprKind::Load(b)) | (TypedExprKind::SoaLen(a), TypedExprKind::SoaLen(b)) => {
+            let same_step = |steps: (&Step, &Step)| match steps {
+                (Step::Deref, Step::Deref) => true,
+                (Step::Field(a), Step::Field(b)) => a == b,
+                _ => false,
+            };
+            a.root == b.root && a.path.len() == b.path.len() && a.path.iter().zip(&b.path).all(same_step)
+        }
+        (TypedExprKind::Cast(x), TypedExprKind::Cast(y)) => a.ty == b.ty && same(x, y),
+        (TypedExprKind::Binary(p, a, b), TypedExprKind::Binary(q, c, d)) => p == q && same(a, c) && same(b, d),
+        _ => false,
+    }
 }
 
 #[cfg(test)]

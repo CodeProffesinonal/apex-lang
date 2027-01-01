@@ -35,6 +35,8 @@ fn main() {
 - **Borrow checking** proves that two mutable references never overlap. LLVM gets to know that, which is what makes the
   rest fast. It also makes data races a compile error.
 - **`comptime`** runs code inside the compiler and leaves only the result in the program.
+- **`extern`** calls the operating system and C libraries. That is enough for a whole
+  [window with buttons and sliders](examples/playground.apx), written only in Apex.
 
 ## Getting started
 
@@ -48,7 +50,11 @@ Apex runs on 64-bit Windows and Linux with an x86 processor, and needs:
 cargo build --release
 target/release/apex run examples/hello.apx
 target/release/apex run benchmarks/particles_simd.apx
+target/release/apex run examples/playground.apx
 ```
+
+The last one opens a window in which 300,000 particles fly around the mouse. It only works on Windows.
+[`examples/gui.apx`](examples/gui.apx) has the window, buttons and sliders, and other programs can import it too.
 
 `gpu for` only needs NVIDIA's normal graphics driver, not CUDA. Programs that use it also run without a GPU.
 
@@ -126,15 +132,20 @@ What this does and does not show:
 
 ### Types and variables
 
-`i32`, `i64`, `usize`, `f32`, `f64`, `bool`, `str`, structs, `soa[T; N]`, and the borrows `&T` and `&mut T`. Variables
+`u8`, `i32`, `i64`, `usize`, `f32`, `f64`, `bool`, `str`, structs, `soa[T; N]`, and the borrows `&T` and `&mut T`. Variables
 cannot change unless they are declared with `let mut`. Numbers never convert by themselves; use `as`.
 
+An `if` can also be a value: `let size = if big { 10 } else { 5 };`. It then needs an `else`, and each branch is a single
+value. Only the branch that is used gets computed.
+
 A `str` is text that is written in the program: `print("energy =", energy);`. It ends on the same line, and can contain
-`\n`, `\t`, `\r`, `\\` and `\"`. Variables, parameters, structs and `comptime let` can hold a `str`, but a `soa` cannot,
-and a `gpu for` cannot use one.
+`\n`, `\t`, `\r`, `\\` and `\"`. `==` and `!=` compare the text itself. Variables, parameters, structs and `comptime let` can
+hold a `str`, but a `soa` cannot, and a `gpu for` cannot use one.
 
 Every operation has a defined result. Integers wrap around, float-to-integer casts stop at the nearest limit, and a bad
 index or an integer division by zero ends the program with a message and exit code 101.
+
+Every operator for numbers also has a short form, such as `x += 1`, `flags |= 4` or `n <<= 2`.
 
 Checking indexes costs little: an ordinary `for` without another loop inside looks at the first and the last one before
 it starts. If they and everything between them are in range, as with `grid[y * width + x]`, it runs without checks.
@@ -144,7 +155,8 @@ it starts. If they and everything between them are in range, as with `grid[y * w
 A `soa` is created in a `let` and passed around as a borrow. There can be any number of `&` borrows, or one `&mut`. A
 borrow lasts until the end of its block, and borrowing one part of a variable borrows all of it.
 
-Small `soa`s, up to 4 KB in total for each function, need no memory allocation, unless the function can call itself.
+The length can be any `usize`, such as the size of a window, but it never changes afterwards. Small `soa`s whose length is a
+constant, up to 4 KB in total for each function, need no memory allocation, unless the function can call itself.
 
 ```rust
 struct Point {
@@ -178,7 +190,7 @@ Runs several passes at once in vector registers. In return:
 
 - Variables from outside the loop can only change with `+=`, `-=` or `*=`, and can only be read after the loop.
 - Float sums may be added up in a different order. Ordinary loops never do that.
-- There is no `break`, `continue`, `return` or `print`.
+- There is no `break`, `continue`, `return`, `print` or call to an `extern` function.
 - **Indexes are not checked.** `simd for p in particles` is always safe; with `simd for i in 0..n`, make sure that `n`
   fits.
 
@@ -236,7 +248,8 @@ In the benchmark above, that made one core about 1.5 times as fast. In return:
 ### `parallel for`
 
 Spreads the passes over the CPU cores, using threads that stay ready between loops. A thread may only write to its own
-variables and to the element at the loop's own index, and nothing else may read what the loop writes:
+variables and to the element at the loop's own index, or to a [row of its own](#rows). Nothing else may read what the loop
+writes:
 
 ```rust
 struct Body {
@@ -261,12 +274,45 @@ fn forces(bodies: &soa[Body], out: &mut soa[Body]) {
   cores. With another loop inside, and 256 passes or more, there are 256 pieces, because passes then often differ in
   length.
 - Starting a loop takes about 2 microseconds, so very short loops are faster without `parallel`.
-- After a loop, the other cores stay busy for about 0.7 milliseconds, waiting for the next one. Waking them from sleep
-  would take far longer than a short loop.
+- After a loop, the other cores stay busy for up to 0.7 milliseconds, waiting for the next one. Waking them from sleep
+  would take far longer than a short loop. Where that wait is often in vain, as in a program that draws a frame and then
+  waits for the screen, they give up sooner.
 - On a CPU with fast and slow cores, the slow ones join once a loop has run for about 50 microseconds. In short
   loops they only get in the way: with one parallel loop for each step, the benchmark above was slower with them than on
   a single fast core.
 - A parallel loop inside a function that was itself called from one runs on a single core.
+
+#### Rows
+
+A `soa` can also be a matrix, with one row for each pass. The index then has to contain the loop's own index times the
+length of a row, and that length must be the same for the whole loop:
+
+```rust
+struct Cell {
+    heat: f32,
+}
+
+fn spread(from: &soa[Cell], to: &mut soa[Cell], width: usize) {
+    parallel for y in 1..from.len / width - 1 {
+        for x in 1..width - 1 {
+            let at = y * width + x;
+            to[at].heat = (from[at - width].heat + from[at + width].heat + from[at - 1].heat + from[at + 1].heat) * 0.25;
+        }
+    }
+}
+
+fn main() {
+    let mut old = soa[Cell; 400 * 400];
+    let mut new = soa[Cell; 400 * 400];
+    old[200 * 400 + 200].heat = 8.0;
+    spread(&old, &mut new, 400);
+    print(new[199 * 400 + 200].heat, new[200 * 400 + 201].heat);
+}
+```
+
+On the PC in the benchmark, this took 7 microseconds instead of 46 on one core. An index outside of the row ends the
+program with a message, except in a `simd for`, which checks no indexes at all. The same works in a `gpu for`, but not
+together with `simd` on the same loop.
 
 ### `gpu for`
 
@@ -303,8 +349,9 @@ fn main() {
 }
 ```
 
-- The rules are those of `parallel for`, and `str` is not allowed. Everything else works as usual: `print` with numbers,
-  a `soa` for each pass, all built-in functions, and functions that call themselves.
+- The rules are those of `parallel for`, and there is no `str`, `print_to`, `extern` function or `soa` whose length is not
+  a constant. Everything else works as usual: `print` with numbers, a `soa` for each pass, all other built-in functions,
+  and functions that call themselves.
 - **Data stays on the card between loops.** The compiler sees where the CPU uses a field, and it is only copied back
   there. 2,000 short loops over a million elements took 0.3 seconds that way, and 3.8 seconds with copying for every
   loop.
@@ -357,6 +404,43 @@ fn main() {
 
 A mistake that shows up during the calculation, such as a division by zero, is a compile error.
 
+### `import` and `extern`
+
+`import "gui.apx";` adds everything in another file to the program. The path starts at the file with the `import` in it, and
+each file is only added once. All of them share one set of names.
+
+`extern` declares functions that are written in C, from the C library or from one that is named, as in
+`extern "user32" { ... }`:
+
+```rust
+struct Byte {
+    value: u8,
+}
+
+extern {
+    fn toupper(letter: i32) -> i32;
+    fn puts(text: &soa[Byte]) -> i32;
+}
+
+fn main() {
+    let mut line = soa[Byte; 100];
+    let length = print_to(&mut line, "half of", 5, "is", 2.5);
+    for i in 0..length {
+        line[i].value = toupper(line[i].value as i32) as u8;
+    }
+    puts(&line);
+}
+```
+
+- They can take numbers, `str`s, and borrows of numbers, structs and `soa`s with a single field. All of these but the
+  numbers arrive as a pointer, and structs have the same layout as in C. They can return a number. An address that only C
+  uses is a `usize`.
+- **Apex believes the declaration.** If it does not match the real function, the program can crash.
+- **C can call Apex functions.** `f as usize` is the address of the function `f`, for a parameter or field where C wants one:
+  `qsort(&mut numbers, numbers.len, 4, compare as usize)`. Such a function can take numbers and borrows, but no `soa`, and
+  return a number. C must call it on the thread that it was called from itself.
+- C can print at another time than `print`, which collects its output when that goes to a file.
+
 ### Built-in functions
 
 | Function | Works on |
@@ -366,6 +450,7 @@ A mistake that shows up during the calculation, such as a division by zero, is a
 | `abs` `min(a, b)` `max(a, b)` | all numbers |
 | `print(a, b, ...)`: one line with spaces in between | numbers, `bool`s and `str`s |
 | `print_f32` `print_f64` `print_i64` | one value of that type |
+| `print_to(&mut bytes, a, b, ...)`: the same text, written to a `soa` of structs with one `u8` instead. Returns its length, and leaves out what does not fit | as `print` |
 
 `print` writes the same text as `%.7g` for an `f32` and `%.15g` for an `f64` in C, but does not use `printf`. In a terminal,
 each line shows up at once. Output to a file or another program is collected and written in blocks of 64 KB, and whatever
@@ -400,10 +485,11 @@ Syntax errors are reported first. Types and borrows are only checked once there 
 
 - 64-bit x86 processors only. Tested on Windows 11, and on Debian 13 under WSL.
 - `gpu for` needs an NVIDIA card from 2016 or later, and uses only the first one. Tested with a GeForce RTX 5070.
-- No modules, generics, enums or arrays other than `soa`. A `soa` has a fixed length and only holds structs of numbers
-  and `bool`s.
-- A `str` can be printed and passed around, but not joined, compared or read from a file or the keyboard.
-- `parallel for` can only write at the loop's own index, so filling a matrix row by row is not possible yet.
+- No generics, enums or arrays other than `soa`. A `soa` cannot grow and only holds structs of numbers and `bool`s.
+- A `str` can be printed, compared and passed around, but not joined. Text from files or the keyboard has to come through
+  C, as bytes.
+- `examples/gui.apx` only works on Windows.
+- In a `parallel for`, a row can only be written in the loop itself, and not by a function that gets a borrow of it.
 - `%` on floats has no vector version, so it slows a `simd for` down. On processors without FMA, which are mostly from
   before 2013, that also goes for `sin`, `cos`, `exp`, `ln` and `pow`.
 - Compile-time code stops after 50 million steps.
@@ -412,6 +498,7 @@ Syntax errors are reported first. Types and borrows are only checked once there 
 
 | File | Stage |
 |---|---|
+| `src/source.rs` | Reads a program and the files it imports |
 | `src/lexer.rs` | Text to tokens |
 | `src/parser.rs`, `src/ast.rs` | Tokens to a syntax tree |
 | `src/sema.rs`, `src/ir.rs` | Type and borrow checking, to a typed tree |

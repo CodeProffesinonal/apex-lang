@@ -6,6 +6,7 @@
 
 declare i32 @snprintf(ptr, i64, ptr, ...)
 declare i64 @strlen(ptr)
+declare i32 @strcmp(ptr, ptr)
 declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
 declare i64 @llvm.cttz.i64(i64, i1)
 declare i128 @llvm.ctlz.i128(i128, i1)
@@ -64,6 +65,11 @@ remember:
   store i8 1, ptr @apx.print.file
   br label %unlock
 unlock:
+  call void @apx.print.unlock()
+  ret void
+}
+
+define internal void @apx.print.unlock() {
   %busy = load i8, ptr @apx.rt.busy
   %alone = icmp eq i8 %busy, 0
   br i1 %alone, label %end, label %free
@@ -76,6 +82,40 @@ wake:
   br label %end
 end:
   ret void
+}
+
+; ---- `print_to` ----
+;
+; Numbers are first written behind whatever waits in the buffer, between `begin` and `unlock`, and then moved.
+
+@apx.print.space = private constant [1 x i8] c" "
+
+; Copies a text to `%to`, where `%used` of `%size` bytes are taken, as far as it fits. Returns how many are taken then.
+define internal i64 @apx.print.add(ptr %to, i64 %size, i64 %used, ptr %text, i64 %bytes) {
+  %left = sub i64 %size, %used
+  %copied = call i64 @llvm.umin.i64(i64 %bytes, i64 %left)
+  %at = getelementptr inbounds i8, ptr %to, i64 %used
+  call void @llvm.memcpy.p0.p0.i64(ptr %at, ptr %text, i64 %copied, i1 false)
+  %sum = add i64 %used, %copied
+  ret i64 %sum
+}
+
+; Where the next number starts, for `move`.
+define internal i64 @apx.print.mark() {
+  %at = call ptr @apx.print.room()
+  %mark = load i64, ptr @apx.print.used
+  ret i64 %mark
+}
+
+; Takes the number behind `%mark` out of the buffer, without the character that follows it, and adds it to `%to`.
+define internal i64 @apx.print.move(ptr %to, i64 %size, i64 %used, i64 %mark) {
+  %end = load i64, ptr @apx.print.used
+  store i64 %mark, ptr @apx.print.used
+  %text = getelementptr inbounds i8, ptr @apx.print.buffer, i64 %mark
+  %all = sub i64 %end, %mark
+  %bytes = add i64 %all, -1
+  %sum = call i64 @apx.print.add(ptr %to, i64 %size, i64 %used, ptr %text, i64 %bytes)
+  ret i64 %sum
 }
 
 ; Empties the buffer before the program ends.

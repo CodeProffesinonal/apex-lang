@@ -7,14 +7,23 @@ use crate::lexer::{Token, TokenKind, escape};
 type Result<T> = std::result::Result<T, Diagnostic>;
 
 /// `tokens` must end with `Eof`, as `lex` guarantees. Reports every syntax error it can find.
+#[cfg(test)]
 pub fn parse<'src>(tokens: &[Token<'src>]) -> std::result::Result<Program<'src>, Vec<Diagnostic>> {
+    let mut program = Program::default();
+    parse_into(&mut program, tokens).map(|()| program)
+}
+
+/// Adds another file to the program.
+pub fn parse_into<'src>(
+    program: &mut Program<'src>,
+    tokens: &[Token<'src>],
+) -> std::result::Result<(), Vec<Diagnostic>> {
     let mut parser =
         Parser { tokens, pos: 0, struct_literals: true, value_block: false, braces: 0, errors: Vec::new() };
-    let mut program = Program { structs: Vec::new(), constants: Vec::new(), functions: Vec::new() };
     while parser.peek().kind != TokenKind::Eof {
         let start = parser.pos;
         parser.braces = 0;
-        if let Err(e) = parser.item(&mut program) {
+        if let Err(e) = parser.item(program) {
             parser.errors.push(e);
             // These words only appear at the top level, so the next one starts a new item.
             while parser.pos == start || !(parser.at_item() || parser.peek().kind == TokenKind::Eof) {
@@ -22,7 +31,7 @@ pub fn parse<'src>(tokens: &[Token<'src>]) -> std::result::Result<Program<'src>,
             }
         }
     }
-    if parser.errors.is_empty() { Ok(program) } else { Err(parser.errors) }
+    if parser.errors.is_empty() { Ok(()) } else { Err(parser.errors) }
 }
 
 struct Parser<'tok, 'src> {
@@ -115,7 +124,7 @@ impl<'src> Parser<'_, 'src> {
 
     fn at_item(&self) -> bool {
         match self.peek().kind {
-            TokenKind::Fn | TokenKind::Struct => true,
+            TokenKind::Fn | TokenKind::Struct | TokenKind::Extern | TokenKind::Import => true,
             // `Eof` is always last, so there is a token after `comptime`.
             TokenKind::Comptime => matches!(self.tokens[self.pos + 1].kind, TokenKind::Fn | TokenKind::Let),
             _ => false,
@@ -129,7 +138,14 @@ impl<'src> Parser<'_, 'src> {
                 program.constants.push(self.constant()?);
             }
             TokenKind::Fn | TokenKind::Comptime => program.functions.push(self.function()?),
-            _ => return self.unexpected("`fn`, `struct`, `comptime fn` or `comptime let`"),
+            TokenKind::Extern => self.external(program)?,
+            // `Source::load` has added the file already.
+            TokenKind::Import => {
+                self.advance();
+                self.expect(TokenKind::String, "the name of a file, as in `import \"file.apx\";`")?;
+                self.semicolon()?;
+            }
+            _ => return self.unexpected("`fn`, `struct`, `extern`, `import`, `comptime fn` or `comptime let`"),
         }
         Ok(())
     }
@@ -155,13 +171,45 @@ impl<'src> Parser<'_, 'src> {
 
     fn function(&mut self) -> Result<Function<'src>> {
         let comptime = self.eat(TokenKind::Comptime);
+        let mut function = self.declaration()?;
+        function.comptime = comptime;
+        function.body = self.block()?;
+        Ok(function)
+    }
+
+    /// `extern "library" { fn name(parameters) -> type; ... }`, or without a library for what is always there.
+    fn external(&mut self, program: &mut Program<'src>) -> Result<()> {
+        self.expect(TokenKind::Extern, "`extern`")?;
+        let library = self.peek();
+        if self.eat(TokenKind::String) {
+            program.libraries.push(unescape(library.text));
+        }
+        self.expect(TokenKind::LBrace, "`{`")?;
+        while !self.eat(TokenKind::RBrace) {
+            if self.peek().kind != TokenKind::Fn {
+                return self.unexpected("`fn` or `}`");
+            }
+            match self.declaration().and_then(|function| self.semicolon().map(|()| function)) {
+                Ok(function) => program.functions.push(Function { external: true, ..function }),
+                Err(e) => {
+                    self.errors.push(e);
+                    while !matches!(self.peek().kind, TokenKind::Fn | TokenKind::RBrace | TokenKind::Eof) {
+                        self.advance();
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A function up to its body.
+    fn declaration(&mut self) -> Result<Function<'src>> {
         self.expect(TokenKind::Fn, "`fn`")?;
         let name = self.name()?;
         self.expect(TokenKind::LParen, "`(`")?;
         let params = self.list(TokenKind::RParen, "`,` or `)`", Self::field)?;
         let ret = if self.eat(TokenKind::Arrow) { Some(self.ty()?) } else { None };
-        let body = self.block()?;
-        Ok(Function { comptime, name, params, ret, body })
+        Ok(Function { comptime: false, external: false, name, params, ret, body: Vec::new() })
     }
 
     fn field(&mut self) -> Result<Field<'src>> {
@@ -173,6 +221,7 @@ impl<'src> Parser<'_, 'src> {
     fn ty(&mut self) -> Result<Type<'src>> {
         let token = self.peek();
         let simple = match token.kind {
+            TokenKind::U8 => TypeKind::U8,
             TokenKind::I32 => TypeKind::I32,
             TokenKind::I64 => TypeKind::I64,
             TokenKind::Usize => TypeKind::Usize,
@@ -246,7 +295,7 @@ impl<'src> Parser<'_, 'src> {
             // A `}` can also end a struct literal in the middle of a statement.
             let ends = match self.advance().kind {
                 Semi => true,
-                RBrace => !matches!(self.peek().kind, Semi | Comma | RParen),
+                RBrace => !matches!(self.peek().kind, Semi | Comma | RParen | Else),
                 _ => false,
             };
             if ends && self.braces <= braces {
@@ -333,6 +382,11 @@ impl<'src> Parser<'_, 'src> {
             TokenKind::StarEq => Some(BinaryOp::Mul),
             TokenKind::SlashEq => Some(BinaryOp::Div),
             TokenKind::PercentEq => Some(BinaryOp::Rem),
+            TokenKind::AmpEq => Some(BinaryOp::BitAnd),
+            TokenKind::PipeEq => Some(BinaryOp::BitOr),
+            TokenKind::CaretEq => Some(BinaryOp::BitXor),
+            TokenKind::ShlEq => Some(BinaryOp::Shl),
+            TokenKind::ShrEq => Some(BinaryOp::Shr),
             TokenKind::RBrace if self.value_block => return Ok(StmtKind::Value(target)),
             _ => {
                 self.semicolon()?;
@@ -454,6 +508,14 @@ impl<'src> Parser<'_, 'src> {
                 self.advance();
                 ExprKind::Comptime(self.block_with(true)?)
             }
+            TokenKind::If => {
+                self.advance();
+                let cond = self.header_expr()?;
+                let then = self.branch_value()?;
+                self.expect(TokenKind::Else, "`else`: an `if` that is used as a value always needs one")?;
+                let otherwise = if self.peek().kind == TokenKind::If { self.primary()? } else { self.branch_value()? };
+                ExprKind::If(Box::new([cond, then, otherwise]))
+            }
             TokenKind::Soa => {
                 self.advance();
                 self.expect(TokenKind::LBracket, "`[`")?;
@@ -476,6 +538,14 @@ impl<'src> Parser<'_, 'src> {
             _ => return self.unexpected("an expression"),
         };
         Ok(Expr { kind, span: self.span_from(token.span.start) })
+    }
+
+    /// `{ value }`
+    fn branch_value(&mut self) -> Result<Expr<'src>> {
+        self.expect(TokenKind::LBrace, "`{`")?;
+        let value = self.expr()?;
+        self.expect(TokenKind::RBrace, "`}`: each branch of an `if` that is used as a value is a single value")?;
+        Ok(value)
     }
 
     fn field_value(&mut self) -> Result<(Name<'src>, Expr<'src>)> {
@@ -501,7 +571,7 @@ fn number<'src>(token: Token) -> Result<ExprKind<'src>> {
 }
 
 /// `literal` still has its quotes. The lexer has checked the escape sequences.
-fn unescape(literal: &str) -> Rc<str> {
+pub fn unescape(literal: &str) -> Rc<str> {
     let mut chars = literal[1..literal.len() - 1].chars();
     let next = || match chars.next()? {
         '\\' => escape(chars.next()?),
@@ -570,6 +640,9 @@ mod tests {
                 format!("{} {{ {} }}", name.text, fields.join(", "))
             }
             ExprKind::Comptime(_) => "comptime".into(),
+            ExprKind::If(parts) => {
+                format!("if {} {{ {} }} else {{ {} }}", show(&parts[0]), show(&parts[1]), show(&parts[2]))
+            }
             ExprKind::Soa { element, len } => format!("soa[{:?}; {}]", element.kind, show(len)),
         }
     }
@@ -674,10 +747,42 @@ mod tests {
                 [Stmt { kind: StmtKind::Expr(_), .. }, Stmt { kind: StmtKind::Return(None), .. }]
             ));
         });
+        with_stmts("a %= b; a &= b; a |= b; a ^= b; a <<= b; a >>= b;", |s| {
+            use BinaryOp::*;
+            let op = |s: &Stmt| if let StmtKind::Assign { op, .. } = s.kind { op } else { None };
+            assert_eq!(s.iter().filter_map(op).collect::<Vec<_>>(), [Rem, BitAnd, BitOr, BitXor, Shl, Shr]);
+        });
         with_stmts("break; continue;", |s| {
             assert!(matches!(s, [Stmt { kind: StmtKind::Break, .. }, Stmt { kind: StmtKind::Continue, .. }]));
         });
         assert!(program("comptime fn f() {}").functions[0].comptime);
+    }
+
+    #[test]
+    fn if_as_a_value() {
+        assert_eq!(expr("if a < b { 1 } else { 2 } + 3"), "(if (a Lt b) { 1 } else { 2 } Add 3)");
+        assert_eq!(expr("if a { 1 } else if b { 2 } else { f(3) }"), "if a { 1 } else { if b { 2 } else { f(3) } }");
+        // At the start of a statement it stays one.
+        with_stmts("if a { f(); } -1;", |s| assert!(matches!(s[0].kind, StmtKind::If { .. }) && s.len() == 2));
+        let found = error("fn f() { let x = if a { 1 }; }");
+        assert_eq!(found, ("expected `else`: an `if` that is used as a value always needs one, found `;`".into(), ";"));
+        assert!(error("fn f() { let x = if a { g(); 1 } else { 2 }; }").0.contains("is a single value"));
+    }
+
+    #[test]
+    fn extern_and_import() {
+        let p = program(
+            r#"import "other.apx"; extern "m" { fn sinh(x: f64) -> f64; fn g(); } extern { fn abort(); } fn f() { }"#,
+        );
+        let functions: Vec<_> = p.functions.iter().map(|f| (f.name.text, f.external)).collect();
+        assert_eq!(functions, [("sinh", true), ("g", true), ("abort", true), ("f", false)]);
+        assert_eq!(p.libraries.iter().map(|l| &**l).collect::<Vec<_>>(), ["m"]);
+
+        assert!(error("import other;").0.contains("the name of a file"));
+        assert_eq!(error("extern { let x; } fn f() { }").0, "expected `fn` or `}`, found `let`");
+        // One mistake hides neither the next declaration nor what follows the block.
+        let found = all_errors("extern { fn a(x); fn b(); fn c(y); } fn f( { }");
+        assert_eq!(found.iter().map(|(_, at)| *at).collect::<Vec<_>>(), [")", ")", "{"]);
     }
 
     #[test]
@@ -744,7 +849,10 @@ mod tests {
         assert_eq!(error("fn f(a: &mut) { }").0, "expected a type, found `)`");
         assert_eq!(error("struct P { x f32 }").0, "expected `:` and a type, found `f32`");
         assert_eq!(error("fn f() {").0, "expected `}`, found end of file");
-        assert_eq!(error("let x = 1;").0, "expected `fn`, `struct`, `comptime fn` or `comptime let`, found `let`");
+        assert_eq!(
+            error("let x = 1;").0,
+            "expected `fn`, `struct`, `extern`, `import`, `comptime fn` or `comptime let`, found `let`"
+        );
         assert_eq!(error("fn f() { a < b < c; }"), ("comparisons cannot be chained; join them with `&&`".into(), "<"));
         assert_eq!(error("fn f() { 18446744073709551616; }"), ("number is too large".into(), "18446744073709551616"));
         assert_eq!(error("fn f() { 1e999; }").0, "number is too large");
@@ -775,7 +883,7 @@ mod tests {
                 "expected an expression, found `{`",
                 "expected an expression, found `=`",
                 "expected an expression, found `)`",
-                "expected `fn`, `struct`, `comptime fn` or `comptime let`, found `7`",
+                "expected `fn`, `struct`, `extern`, `import`, `comptime fn` or `comptime let`, found `7`",
                 "expected an expression, found `;`",
                 "expected an expression, found `}`",
             ]

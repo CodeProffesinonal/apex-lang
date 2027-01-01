@@ -2,11 +2,13 @@ use std::rc::Rc;
 
 use crate::diagnostics::Span;
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Program<'src> {
     pub structs: Vec<Struct<'src>>,
     pub constants: Vec<Constant<'src>>,
     pub functions: Vec<Function<'src>>,
+    /// Names from `extern "name" { ... }`, for the linker.
+    pub libraries: Vec<Rc<str>>,
 }
 
 /// `comptime let NAME: type = value;`
@@ -39,6 +41,8 @@ pub struct Field<'src> {
 #[derive(Debug)]
 pub struct Function<'src> {
     pub comptime: bool,
+    /// Declared in an `extern` block, so there is no `body`.
+    pub external: bool,
     pub name: Name<'src>,
     pub params: Vec<Field<'src>>,
     pub ret: Option<Type<'src>>,
@@ -53,6 +57,7 @@ pub struct Type<'src> {
 
 #[derive(Debug)]
 pub enum TypeKind<'src> {
+    U8,
     I32,
     I64,
     Usize,
@@ -160,6 +165,8 @@ pub enum ExprKind<'src> {
     },
     /// `comptime { statements value }`
     Comptime(Block<'src>),
+    /// `if cond { value } else { value }`
+    If(Box<[Expr<'src>; 3]>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

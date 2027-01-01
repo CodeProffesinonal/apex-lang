@@ -19,6 +19,7 @@ pub type ConstantId = usize;
 pub enum Base {
     /// What a function without `->` returns.
     Nothing,
+    U8,
     I32,
     I64,
     Usize,
@@ -51,6 +52,7 @@ pub struct Ty {
 
 impl Ty {
     pub const BOOL: Ty = Ty::value(Base::Bool);
+    pub const U8: Ty = Ty::value(Base::U8);
     pub const USIZE: Ty = Ty::value(Base::Usize);
     pub const STR: Ty = Ty::value(Base::Str);
 
@@ -59,7 +61,20 @@ impl Ty {
     }
 
     pub fn is_int(self) -> bool {
-        self.by == By::Value && matches!(self.base, Base::I32 | Base::I64 | Base::Usize)
+        self.by == By::Value && matches!(self.base, Base::U8 | Base::I32 | Base::I64 | Base::Usize)
+    }
+
+    pub fn is_unsigned(self) -> bool {
+        self == Ty::U8 || self == Ty::USIZE
+    }
+
+    /// How many bits an integer has.
+    pub fn bits(self) -> u32 {
+        match self.base {
+            Base::U8 => 8,
+            Base::I32 => 32,
+            _ => 64,
+        }
     }
 
     pub fn is_float(self) -> bool {
@@ -89,6 +104,8 @@ pub struct TypedModule<'src> {
     pub structs: Vec<StructDef<'src>>,
     pub constants: Vec<Rc<Constant<'src>>>,
     pub functions: Vec<TypedFunction<'src>>,
+    /// What the `extern` functions need the linker to add.
+    pub libraries: Vec<Rc<str>>,
 }
 
 /// A `comptime let`, already computed.
@@ -115,6 +132,8 @@ pub struct FieldDef<'src> {
 pub struct TypedFunction<'src> {
     pub name: &'src str,
     pub comptime: bool,
+    /// Comes from a library and has no body.
+    pub external: bool,
     /// Parameter `i` is `locals[i]`.
     pub params: Vec<Param>,
     pub ret: Ty,
@@ -179,6 +198,9 @@ pub enum TypedStmt {
         reductions: Vec<Reduction>,
         /// `Some` for `parallel for`: the variables from outside that the body uses, without constants.
         parallel: Option<Vec<LocalId>>,
+        /// The outer `soa`s in which each pass has a row of its own, and how long a row is. The program checks that every
+        /// index is in the row of its pass.
+        rows: Vec<(LocalId, TypedExpr)>,
         /// `gpu for`, which is also `parallel` for when there is no GPU.
         gpu: bool,
         /// Not `simd`, but LLVM can probably turn it into vector code, and there is math that gains from it.
@@ -234,12 +256,15 @@ impl TypedExpr {
             TypedExprKind::Unary(_, x) | TypedExprKind::Cast(x) | TypedExprKind::FieldOf(x, _) => expr(x),
             TypedExprKind::Binary(_, l, r) => expr(l) || expr(r),
             TypedExprKind::Math(_, args) | TypedExprKind::Print(args) => args.iter().any(expr),
+            TypedExprKind::PrintTo(to, args) => expr(to) || args.iter().any(expr),
+            TypedExprKind::If(parts) => parts.iter().any(expr),
+            TypedExprKind::Soa(len) => len.as_ref().is_some_and(|len| expr(len)),
             TypedExprKind::Struct(fields) => fields.iter().any(|(_, value)| expr(value)),
             TypedExprKind::Int(_)
             | TypedExprKind::Float(_)
             | TypedExprKind::Bool(_)
             | TypedExprKind::Str(_)
-            | TypedExprKind::Soa => false,
+            | TypedExprKind::Function(_) => false,
         }
     }
 }
@@ -278,18 +303,25 @@ pub enum TypedExprKind {
     /// Address of a place. The place's own type still has the `soa` length when `ty` has dropped it.
     Borrow(Place),
     SoaLen(Place),
-    /// New buffer; the type holds the element and length. Only appears directly in a `Let`.
-    Soa,
+    /// New buffer; the type holds the element and, unless it is only known while the program runs, the length. Only
+    /// appears directly in a `Let`.
+    Soa(Option<Box<TypedExpr>>),
     /// `Neg` or `Not`
     Unary(UnaryOp, Box<TypedExpr>),
     Binary(BinaryOp, Box<TypedExpr>, Box<TypedExpr>),
     /// Converts to the expression's own type.
     Cast(Box<TypedExpr>),
     Call(FunctionId, Vec<TypedExpr>),
+    /// The address of a function, for C to call.
+    Function(FunctionId),
     /// Arguments and result all have the same type.
     Math(Math, Vec<TypedExpr>),
     /// Built in: writes numbers, `bool`s and `str`s to stdout, on one line.
     Print(Vec<TypedExpr>),
+    /// Built in: writes the same text to a borrowed `soa` of bytes instead. Returns how many bytes that took.
+    PrintTo(Box<TypedExpr>, Vec<TypedExpr>),
+    /// Condition, and a value for each case. Only one of them is worked out.
+    If(Box<[TypedExpr; 3]>),
     /// Every field once, in the order written.
     Struct(Vec<(usize, TypedExpr)>),
     /// Field of a struct value that is not stored anywhere, such as `f().x`.

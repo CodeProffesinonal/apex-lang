@@ -7,12 +7,15 @@ mod ir;
 mod lexer;
 mod parser;
 mod sema;
+mod source;
 mod vector;
 
 use std::io::{Error, ErrorKind, Result, Write};
 use std::process::{Command, ExitCode, Stdio};
+use std::rc::Rc;
 
 use diagnostics::{Diagnostic, Span};
+use source::Source;
 
 /// The compiler recurses once per nesting level, and Windows gives the main thread only 1 MB of stack.
 // shortcut: absurdly deep nesting still overflows, add a depth limit in the parser if untrusted code is ever compiled.
@@ -35,34 +38,35 @@ fn run() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let file = match std::fs::read_to_string(path) {
-        Ok(file) => file,
+    let (source, errors) = match Source::load(path) {
+        Ok(loaded) => loaded,
         Err(e) => {
             eprintln!("error: cannot read {path}: {e}");
             return ExitCode::FAILURE;
         }
     };
-    // Windows editors and PowerShell often add a byte-order mark.
-    let src = file.strip_prefix('\u{feff}').unwrap_or(&file);
-
-    let llvm = match compile(command, path, src) {
-        Ok(Some(code)) => match embed_gpu(code) {
-            Ok(llvm) => llvm,
-            failed => return finish(failed.map(drop)),
-        },
+    let compiled = if errors.is_empty() { compile(command, path, &source) } else { Err(errors) };
+    let (llvm, libraries) = match compiled {
+        Ok(Some(mut code)) => {
+            let libraries = std::mem::take(&mut code.libraries);
+            match embed_gpu(code) {
+                Ok(llvm) => (llvm, libraries),
+                failed => return finish(failed.map(drop)),
+            }
+        }
         Ok(None) => return ExitCode::SUCCESS,
         Err(errors) => {
             for e in errors {
-                eprintln!("{}\n", e.render(path, src));
+                eprintln!("{}\n", source.render(&e));
             }
             return ExitCode::FAILURE;
         }
     };
     finish(match (command, out) {
-        ("run", _) => run_native(&llvm),
-        ("build", Some(out)) => build_native(&llvm, out),
+        ("run", _) => run_native(&llvm, &libraries),
+        ("build", Some(out)) => build_native(&llvm, &libraries, out),
         // `-` is standard output.
-        ("emit-asm", out) => clang("clang", "ir", &llvm, out.unwrap_or("-"), true),
+        ("emit-asm", out) => clang("clang", "ir", &llvm, &[], out.unwrap_or("-"), true),
         (_, Some(out)) => std::fs::write(out, llvm),
         _ => std::io::stdout().write_all(llvm.as_bytes()),
     })
@@ -75,15 +79,27 @@ fn finish(result: Result<()>) -> ExitCode {
 }
 
 /// Returns the generated code, or nothing when `command` stops at an earlier stage.
-fn compile(command: &str, path: &str, src: &str) -> std::result::Result<Option<codegen::Code>, Vec<Diagnostic>> {
-    let tokens = lexer::lex(src)?;
+fn compile(command: &str, path: &str, source: &Source) -> std::result::Result<Option<codegen::Code>, Vec<Diagnostic>> {
+    let mut program = ast::Program::default();
+    let mut errors = Vec::new();
+    for (text, start) in source.files() {
+        let parsed = lexer::lex_from(text, start).and_then(|tokens| {
+            if command != "tokens" {
+                return parser::parse_into(&mut program, &tokens);
+            }
+            for t in tokens {
+                println!("{:?}\t{:?}\t{}", t.span, t.kind, t.text);
+            }
+            Ok(())
+        });
+        errors.extend(parsed.err().into_iter().flatten());
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
     if command == "tokens" {
-        for t in tokens {
-            println!("{:?}\t{:?}\t{}", t.span, t.kind, t.text);
-        }
         return Ok(None);
     }
-    let program = parser::parse(&tokens)?;
     if command == "parse" {
         println!("{program:#?}");
         return Ok(None);
@@ -97,11 +113,11 @@ fn compile(command: &str, path: &str, src: &str) -> std::result::Result<Option<c
         let message = "this program has no `main` function, so it cannot be built".into();
         return Err(vec![Diagnostic { message, span: Span { start: 0, end: 0 } }]);
     }
-    Ok(Some(codegen::generate(&module, path, src)))
+    Ok(Some(codegen::generate(&module, path, source)))
 }
 
-fn build_native(llvm: &str, out: &str) -> Result<()> {
-    clang("clang", "ir", llvm, out, out.ends_with(".s"))
+fn build_native(llvm: &str, libraries: &[Rc<str>], out: &str) -> Result<()> {
+    clang("clang", "ir", llvm, libraries, out, out.ends_with(".s"))
 }
 
 /// The whole program as LLVM IR. Compiles what is meant for the GPU, and puts the result into the rest.
@@ -117,16 +133,20 @@ fn embed_gpu(mut code: codegen::Code) -> Result<String> {
 const IN_ORDER: &str = "-force-ordered-reductions=true";
 
 /// Compiles `source` for this CPU, to a program or to assembly.
-fn clang(program: &str, language: &str, source: &str, out: &str, assembly: bool) -> Result<()> {
+fn clang(program: &str, language: &str, source: &str, libraries: &[Rc<str>], out: &str, assembly: bool) -> Result<()> {
+    let libraries: Vec<_> = libraries.iter().map(|library| format!("-l{library}")).collect();
     let mut args = vec!["-march=native", "-x", language, "-", "-o", out];
     if language == "ir" {
         args.extend(["-mllvm", IN_ORDER]);
     }
-    match assembly {
-        true => args.push("-S"),
+    if assembly {
+        args.push("-S");
+    } else {
+        args.extend(libraries.iter().map(String::as_str));
         // Windows finds its libraries by itself.
-        false if cfg!(windows) => {}
-        false => args.extend(["-lm", "-lpthread", "-ldl"]),
+        if !cfg!(windows) {
+            args.extend(["-lm", "-lpthread", "-ldl"]);
+        }
     }
     // Only `emit-asm` without a file prints anything.
     std::io::stdout().write_all(&run_clang(program, &args, source)?)
@@ -161,9 +181,9 @@ fn run_clang(program: &str, args: &[&str], source: &str) -> Result<Vec<u8>> {
 }
 
 /// Builds to a temporary file, runs it and exits with its exit code.
-fn run_native(llvm: &str) -> Result<()> {
+fn run_native(llvm: &str, libraries: &[Rc<str>]) -> Result<()> {
     let exe = std::env::temp_dir().join(format!("apex-{}.exe", std::process::id()));
-    build_native(llvm, &exe.to_string_lossy())?;
+    build_native(llvm, libraries, &exe.to_string_lossy())?;
     let status = Command::new(&exe).status();
     std::fs::remove_file(&exe)?;
     std::process::exit(status?.code().unwrap_or(1));

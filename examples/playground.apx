@@ -1,0 +1,143 @@
+// 300,000 particles that fly around the mouse. Hold the left button to push them away. Windows only, because of `gui.apx`.
+import "gui.apx";
+
+struct Particle {
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+}
+
+// Light that the particles leave behind in a pixel, by whether they were slow or fast.
+struct Light {
+    slow: f32,
+    fast: f32,
+}
+
+struct Settings {
+    pull: f32,
+    swirl: f32,
+    friction: f32,
+    trail: f32,
+    paused: bool,
+}
+
+comptime let PANEL: i32 = 260;
+
+fn scatter(particles: &mut soa[Particle], width: f32, height: f32) {
+    // Steps that never meet again spread the points evenly.
+    for i in 0..particles.len {
+        particles[i].x = (i as f32 * 0.7548777) % 1.0 * width;
+        particles[i].y = (i as f32 * 0.5698403) % 1.0 * height;
+        particles[i].vx = 0.0;
+        particles[i].vy = 0.0;
+    }
+}
+
+fn step(particles: &mut soa[Particle], settings: &Settings, to: &Point, push: bool, width: f32, height: f32, dt: f32) {
+    let to_x = to.x as f32;
+    let to_y = to.y as f32;
+    let pull = settings.pull * if push { -900000.0 } else { 300000.0 };
+    let swirl = settings.swirl * 120000.0;
+    let keep = exp(-settings.friction * 2.0 * dt);
+    parallel simd for p in particles {
+        let dx = to_x - p.x;
+        let dy = to_y - p.y;
+        let near = dt / (dx * dx + dy * dy + 900.0);
+        p.vx = (p.vx + (dx * pull - dy * swirl) * near) * keep;
+        p.vy = (p.vy + (dy * pull + dx * swirl) * near) * keep;
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        // Bounces off the edges.
+        p.vx = if p.x < 0.0 { abs(p.vx) } else if p.x > width { -abs(p.vx) } else { p.vx };
+        p.vy = if p.y < 0.0 { abs(p.vy) } else if p.y > height { -abs(p.vy) } else { p.vy };
+    }
+}
+
+fn channel(light: f32) -> i32 {
+    return (255.0 * (1.0 - exp(-light))) as i32;
+}
+
+fn draw(particles: &soa[Particle], light: &mut soa[Light], pixels: &mut soa[Pixel], width: usize, trail: f32) {
+    parallel simd for l in light {
+        l.slow *= trail;
+        l.fast *= trail;
+    }
+    let right = width as f32;
+    let bottom = (light.len / max(width, 1)) as f32;
+    for p in particles {
+        if p.x >= 0.0 && p.x < right && p.y >= 0.0 && p.y < bottom {
+            let fast = min((p.vx * p.vx + p.vy * p.vy) * 0.000002, 1.0);
+            let at = p.y as usize * width + p.x as usize;
+            light[at].slow += 1.0 - fast;
+            light[at].fast += fast;
+        }
+    }
+    parallel simd for i in 0..pixels.len {
+        let slow = light[i].slow * (1.0 - trail);
+        let fast = light[i].fast * (1.0 - trail);
+        let red = channel(0.03 + slow * 0.25 + fast * 2.0);
+        let green = channel(0.04 + slow * 0.9 + fast * 0.9);
+        let blue = channel(0.07 + slow * 2.0 + fast * 0.3);
+        pixels[i].color = red << 16 | green << 8 | blue;
+    }
+}
+
+// Returns whether the particles should start again.
+fn panel(ui: &mut Ui, settings: &mut Settings, count: usize, rate: f32) -> bool {
+    box(ui, 12, 12, PANEL, 350, 20, 0x161B28);
+    let x = 32;
+    let width = PANEL - 40;
+    let mut text = soa[Byte; 64];
+    let length = print_to(&mut text, count, "particles");
+    label(ui, x, 28, 0, TEXT, &text, length);
+    let length = print_to(&mut text, rate as i32, "fps");
+    label(ui, x + width, 28, 2, ACCENT, &text, length);
+
+    settings.pull = slider(ui, x, 64, width, "Pull", settings.pull);
+    settings.swirl = slider(ui, x, 120, width, "Swirl", settings.swirl);
+    settings.friction = slider(ui, x, 176, width, "Friction", settings.friction);
+    settings.trail = slider(ui, x, 232, width, "Trail", settings.trail);
+
+    if button(ui, x, 306, width / 2 - 5, if settings.paused { "Continue" } else { "Pause" }) {
+        settings.paused = !settings.paused;
+    }
+    return button(ui, x + width / 2 + 5, 306, width / 2 - 5, "Scatter");
+}
+
+fn main() {
+    let mut ui = open_window("Apex playground", 1280, 760);
+    let mut open = next_frame(&mut ui);
+    let mut settings = Settings { pull: 0.5, swirl: 0.3, friction: 0.25, trail: 0.8, paused: false };
+    let mut particles = soa[Particle; 300000];
+    scatter(&mut particles, ui.width as f32, ui.height as f32);
+    let mut rate: f32 = 60.0;
+
+    while open {
+        // New pictures whenever the window has another size.
+        let width = ui.width as usize;
+        let height = ui.height as usize;
+        let mut light = soa[Light; width * height];
+        let mut pixels = soa[Pixel; width * height];
+        while open && ui.width as usize == width && ui.height as usize == height {
+            let over = mouse_in(&ui, 12, 12, PANEL, 350);
+            let inside = mouse_in(&ui, 0, 0, ui.width, ui.height) && !over;
+            let middle = Point { x: ui.width / 2, y: ui.height / 2 };
+            let to = if inside { ui.mouse } else { middle };
+            if !settings.paused {
+                let push = inside && ui.down && ui.held < 0;
+                // After a long pause, such as while the window is moved, it goes on where it was.
+                let dt = min(ui.seconds, 0.033);
+                step(&mut particles, &settings, &to, push, width as f32, height as f32, dt);
+                draw(&particles, &mut light, &mut pixels, width, settings.trail * 0.98);
+            }
+            show(&ui, &pixels);
+            rate += (1.0 / max(ui.seconds, 0.0001) - rate) * 0.05;
+            if panel(&mut ui, &mut settings, particles.len, rate) {
+                scatter(&mut particles, width as f32, height as f32);
+            }
+            present(&ui);
+            open = next_frame(&mut ui);
+        }
+    }
+}

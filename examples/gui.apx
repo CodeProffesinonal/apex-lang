@@ -1,0 +1,316 @@
+// A window with buttons and sliders, for Windows. This is all plain Apex: `extern` calls the functions that Windows
+// offers to every program. Another file can use it with `import "gui.apx";`, see `playground.apx`.
+//
+// Nothing here remembers the buttons and sliders. A program shows all of them again in every frame, between `show` and
+// `present`, and learns right there what the user does with them.
+
+extern "user32" {
+    fn RegisterClassA(class: &WindowClass) -> i32;
+    fn CreateWindowExA(
+        extended: i32, class: str, title: str, style: i32, x: i32, y: i32, width: i32, height: i32, parent: usize,
+        menu: usize, instance: usize, extra: usize,
+    ) -> usize;
+    fn DefWindowProcA(window: usize, kind: i32, wide: usize, long: i64) -> i64;
+    fn IsWindow(window: usize) -> i32;
+    fn LoadCursorA(instance: usize, name: usize) -> usize;
+    fn PeekMessageA(message: &mut Message, window: usize, first: i32, last: i32, remove: i32) -> i32;
+    fn DispatchMessageA(message: &Message) -> i64;
+    fn GetClientRect(window: usize, area: &mut Area) -> i32;
+    fn GetKeyState(key: i32) -> i32;
+    fn SetCapture(window: usize) -> usize;
+    fn ReleaseCapture() -> i32;
+    fn GetDC(window: usize) -> usize;
+}
+
+extern "gdi32" {
+    fn CreateCompatibleDC(like: usize) -> usize;
+    fn CreateCompatibleBitmap(like: usize, width: i32, height: i32) -> usize;
+    fn CreateFontA(
+        height: i32, width: i32, tilt: i32, turn: i32, weight: i32, italic: i32, underline: i32, strike: i32,
+        letters: i32, precision: i32, clipping: i32, quality: i32, family: i32, name: str,
+    ) -> usize;
+    fn GetStockObject(number: i32) -> usize;
+    fn SelectObject(canvas: usize, object: usize) -> usize;
+    fn DeleteObject(object: usize) -> i32;
+    fn SetDIBitsToDevice(
+        canvas: usize, x: i32, y: i32, width: i32, height: i32, from_x: i32, from_y: i32, first: i32, lines: i32,
+        pixels: &soa[Pixel], about: &BitmapInfo, palette: i32,
+    ) -> i32;
+    fn BitBlt(
+        to: usize, x: i32, y: i32, width: i32, height: i32, from: usize, from_x: i32, from_y: i32, how: i32,
+    ) -> i32;
+    fn RoundRect(canvas: usize, left: i32, top: i32, right: i32, bottom: i32, round_x: i32, round_y: i32) -> i32;
+    fn SetDCBrushColor(canvas: usize, color: i32) -> i32;
+    fn SetDCPenColor(canvas: usize, color: i32) -> i32;
+    fn SetTextColor(canvas: usize, color: i32) -> i32;
+    fn SetTextAlign(canvas: usize, how: i32) -> i32;
+    fn SetBkMode(canvas: usize, mode: i32) -> i32;
+    fn TextOutA(canvas: usize, x: i32, y: i32, text: &soa[Byte], length: i32) -> i32;
+}
+
+extern "dwmapi" {
+    fn DwmFlush() -> i32;
+}
+
+extern "kernel32" {
+    fn RtlMoveMemory(to: usize, from: &Point, bytes: usize);
+    fn GetConsoleProcessList(ids: &mut i32, room: i32) -> i32;
+    fn FreeConsole() -> i32;
+    fn QueryPerformanceCounter(ticks: &mut i64) -> i32;
+    fn QueryPerformanceFrequency(ticks: &mut i64) -> i32;
+}
+
+struct WindowClass {
+    style: i32,
+    procedure: usize,
+    class_extra: i32,
+    window_extra: i32,
+    instance: usize,
+    icon: usize,
+    cursor: usize,
+    background: usize,
+    menu: usize,
+    name: str,
+}
+
+struct Message {
+    window: usize,
+    kind: i32,
+    wide: usize,
+    long: i64,
+    time: i32,
+    x: i32,
+    y: i32,
+}
+
+struct Area {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+struct BitmapInfo {
+    size: i32,
+    width: i32,
+    height: i32,
+    planes_and_bits: i32,
+    compression: i32,
+    bytes: i32,
+    x_per_meter: i32,
+    y_per_meter: i32,
+    colors: i32,
+    important: i32,
+}
+
+// 0xRRGGBB
+struct Pixel {
+    color: i32,
+}
+
+struct Byte {
+    value: u8,
+}
+
+struct Ui {
+    window: usize,
+    screen: usize,
+    canvas: usize,
+    bitmap: usize,
+    width: i32,
+    height: i32,
+    mouse: Point,
+    // The left button is down, and it went down in this frame.
+    down: bool,
+    pressed: bool,
+    // The `y` of the slider that follows the mouse, or -1.
+    held: i32,
+    ticks: i64,
+    // Since the last frame.
+    seconds: f32,
+}
+
+comptime let TEXT: i32 = 0xE8ECF4;
+comptime let FAINT: i32 = 0x8C96AA;
+comptime let ACCENT: i32 = 0x4FC3F7;
+
+// Windows calls this when something happens to the window.
+fn window_procedure(window: usize, kind: i32, wide: usize, long: i64) -> i64 {
+    if kind == 0x24 {
+        // It asks how small the window may get. The answer belongs at byte 24 of the struct that `long` points to.
+        let smallest = Point { x: 320, y: 420 };
+        RtlMoveMemory(long as usize + 24, &smallest, 8);
+        return 0;
+    }
+    // Does what every window should, such as moving, resizing and closing.
+    return DefWindowProcA(window, kind, wide, long);
+}
+
+fn open_window(title: str, width: i32, height: i32) -> Ui {
+    // Started from the desktop, the program gets a console of its own, which nobody needs.
+    let mut id = 0;
+    if GetConsoleProcessList(&mut id, 1) == 1 {
+        FreeConsole();
+    }
+    let class = WindowClass {
+        style: 0,
+        procedure: window_procedure as usize,
+        class_extra: 0,
+        window_extra: 0,
+        instance: 0,
+        icon: 0,
+        cursor: LoadCursorA(0, 32512),
+        background: 0,
+        menu: 0,
+        name: "ApexWindow",
+    };
+    RegisterClassA(&class);
+    // An ordinary window that is visible, wherever Windows wants to put it.
+    let anywhere = -2147483648;
+    let window = CreateWindowExA(0, "ApexWindow", title, 0x10CF0000, anywhere, anywhere, width, height, 0, 0, 0, 0);
+    let screen = GetDC(window);
+    let canvas = CreateCompatibleDC(screen);
+    SelectObject(canvas, CreateFontA(-15, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI"));
+    SelectObject(canvas, GetStockObject(18));
+    SelectObject(canvas, GetStockObject(19));
+    SetBkMode(canvas, 1);
+    return Ui {
+        window: window,
+        screen: screen,
+        canvas: canvas,
+        bitmap: 0,
+        width: 0,
+        height: 0,
+        mouse: Point { x: -1, y: -1 },
+        down: false,
+        pressed: false,
+        held: -1,
+        ticks: 0,
+        seconds: 0.0,
+    };
+}
+
+// Finds out what has happened since the last frame. Returns `false` once the window is closed.
+fn next_frame(ui: &mut Ui) -> bool {
+    ui.pressed = false;
+    let mut message = Message { window: 0, kind: 0, wide: 0, long: 0, time: 0, x: 0, y: 0 };
+    while PeekMessageA(&mut message, 0, 0, 0, 1) != 0 {
+        if message.kind >= 0x200 && message.kind <= 0x202 {
+            // Two numbers of 16 bits.
+            let at = message.long as i32;
+            ui.mouse = Point { x: at << 16 >> 16, y: at >> 16 };
+        }
+        if message.kind == 0x201 {
+            ui.pressed = true;
+            // So that a slider still follows the mouse outside of the window.
+            SetCapture(ui.window);
+        } else if message.kind == 0x202 {
+            ReleaseCapture();
+        }
+        DispatchMessageA(&message);
+    }
+    ui.down = ui.pressed || GetKeyState(1) & 0x8000 != 0;
+    if !ui.down {
+        ui.held = -1;
+    }
+
+    let mut area = Area { left: 0, top: 0, right: 0, bottom: 0 };
+    GetClientRect(ui.window, &mut area);
+    if area.right != ui.width || area.bottom != ui.height {
+        ui.width = area.right;
+        ui.height = area.bottom;
+        let old = ui.bitmap;
+        ui.bitmap = CreateCompatibleBitmap(ui.screen, max(ui.width, 1), max(ui.height, 1));
+        SelectObject(ui.canvas, ui.bitmap);
+        DeleteObject(old);
+    }
+
+    let before = ui.ticks;
+    let mut per_second: i64 = 1;
+    QueryPerformanceFrequency(&mut per_second);
+    QueryPerformanceCounter(&mut ui.ticks);
+    ui.seconds = if before == 0 { 0.0 } else { (ui.ticks - before) as f32 / per_second as f32 };
+    return IsWindow(ui.window) != 0;
+}
+
+// Fills the window with a picture of the same size.
+fn show(ui: &Ui, pixels: &soa[Pixel]) {
+    let about = BitmapInfo {
+        size: 40,
+        width: ui.width,
+        // Negative: starts with the top line.
+        height: -ui.height,
+        planes_and_bits: 0x200001,
+        compression: 0,
+        bytes: 0,
+        x_per_meter: 0,
+        y_per_meter: 0,
+        colors: 0,
+        important: 0,
+    };
+    SetDIBitsToDevice(ui.canvas, 0, 0, ui.width, ui.height, 0, 0, 0, ui.height, pixels, &about, 0);
+}
+
+// Makes the finished frame visible, and waits until the screen is ready for another one.
+fn present(ui: &Ui) {
+    BitBlt(ui.screen, 0, 0, ui.width, ui.height, ui.canvas, 0, 0, 0xCC0020);
+    DwmFlush();
+}
+
+// Windows wants blue first.
+fn swapped(color: i32) -> i32 {
+    return color >> 16 & 255 | color & 0xFF00 | (color & 255) << 16;
+}
+
+fn box(ui: &Ui, x: i32, y: i32, width: i32, height: i32, round: i32, color: i32) {
+    SetDCBrushColor(ui.canvas, swapped(color));
+    SetDCPenColor(ui.canvas, swapped(color));
+    RoundRect(ui.canvas, x, y, x + width, y + height, round, round);
+}
+
+// `align` is 0 if the text starts at `x`, 2 if it ends there, and 6 if `x` is its middle.
+fn label(ui: &Ui, x: i32, y: i32, align: i32, color: i32, text: &soa[Byte], length: usize) {
+    SetTextAlign(ui.canvas, align);
+    SetTextColor(ui.canvas, swapped(color));
+    TextOutA(ui.canvas, x, y, text, length as i32);
+}
+
+fn mouse_in(ui: &Ui, x: i32, y: i32, width: i32, height: i32) -> bool {
+    return ui.mouse.x >= x && ui.mouse.x < x + width && ui.mouse.y >= y && ui.mouse.y < y + height;
+}
+
+// Returns whether it has just been clicked.
+fn button(ui: &Ui, x: i32, y: i32, width: i32, name: str) -> bool {
+    let over = mouse_in(ui, x, y, width, 32);
+    box(ui, x, y, width, 32, 10, if over && ui.down { ACCENT } else if over { 0x3A4560 } else { 0x2A3246 });
+    let mut text = soa[Byte; 64];
+    let length = print_to(&mut text, name);
+    label(ui, x + width / 2, y + 6, 6, if over && ui.down { 0x10141E } else { TEXT }, &text, length);
+    return over && ui.pressed;
+}
+
+// Returns the new value, from 0 to 1.
+fn slider(ui: &mut Ui, x: i32, y: i32, width: i32, name: str, value: f32) -> f32 {
+    if ui.pressed && mouse_in(ui, x - 8, y + 18, width + 16, 24) {
+        ui.held = y;
+    }
+    let held = ui.held == y;
+    let new = if held { min(max((ui.mouse.x - x) as f32 / width as f32, 0.0), 1.0) } else { value };
+
+    let mut text = soa[Byte; 64];
+    let length = print_to(&mut text, name);
+    label(ui, x, y, 0, FAINT, &text, length);
+    let length = print_to(&mut text, (new * 100.0) as i32, "%");
+    label(ui, x + width, y, 2, TEXT, &text, length);
+
+    let knob = x + (new * width as f32) as i32;
+    box(ui, x, y + 28, width, 4, 4, 0x2A3246);
+    box(ui, x, y + 28, knob - x + 2, 4, 4, ACCENT);
+    box(ui, knob - 7, y + 23, 14, 14, 14, if held { 0xFFFFFF } else { ACCENT });
+    return new;
+}

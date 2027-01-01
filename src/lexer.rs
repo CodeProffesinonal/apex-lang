@@ -6,11 +6,12 @@ pub enum TokenKind {
     Ident, Int, Float, String,
     // Keywords
     Fn, Struct, Soa, Let, Mut, If, Else, While, For, In, Simd, Parallel, Gpu, Break, Continue, Comptime, Return, As, True, False,
+    Extern, Import,
     // Primitive types
-    I32, I64, Usize, F32, F64, Bool, Str,
+    U8, I32, I64, Usize, F32, F64, Bool, Str,
     // Operators
     Plus, Minus, Star, Slash, Percent,
-    Eq, PlusEq, MinusEq, StarEq, SlashEq, PercentEq,
+    Eq, PlusEq, MinusEq, StarEq, SlashEq, PercentEq, AmpEq, PipeEq, CaretEq, ShlEq, ShrEq,
     EqEq, NotEq, Lt, LtEq, Gt, GtEq,
     AndAnd, OrOr, Not, Amp, Pipe, Caret, Shl, Shr,
     // Punctuation
@@ -29,9 +30,13 @@ pub struct Token<'src> {
 
 /// Returns the tokens, ending with `Eof`, or every lexical error in the file.
 pub fn lex(src: &str) -> Result<Vec<Token<'_>>, Vec<Diagnostic>> {
+    lex_from(src, 0)
+}
+
+/// The same for a file that starts at `start` and is the last one in `src`.
+pub fn lex_from(src: &str, mut start: usize) -> Result<Vec<Token<'_>>, Vec<Diagnostic>> {
     let mut tokens = Vec::new();
     let mut errors = Vec::new();
-    let mut start = 0;
     loop {
         start += trivia_len(&src[start..]);
         let rest = &src[start..];
@@ -103,6 +108,9 @@ fn word_kind(word: &str) -> TokenKind {
         "as" => As,
         "true" => True,
         "false" => False,
+        "extern" => Extern,
+        "import" => Import,
+        "u8" => U8,
         "i32" => I32,
         "i64" => I64,
         "usize" => Usize,
@@ -192,10 +200,12 @@ pub fn escape(c: char) -> Option<char> {
     })
 }
 
-/// Two-character operators come first so the longest match wins.
+/// Longer operators come first so the longest match wins.
 fn punctuation(s: &str) -> Option<(usize, TokenKind)> {
     use TokenKind::*;
     Some(match s.as_bytes() {
+        [b'<', b'<', b'=', ..] => (3, ShlEq),
+        [b'>', b'>', b'=', ..] => (3, ShrEq),
         [b'-', b'>', ..] => (2, Arrow),
         [b'.', b'.', ..] => (2, DotDot),
         [b'=', b'=', ..] => (2, EqEq),
@@ -211,6 +221,9 @@ fn punctuation(s: &str) -> Option<(usize, TokenKind)> {
         [b'*', b'=', ..] => (2, StarEq),
         [b'/', b'=', ..] => (2, SlashEq),
         [b'%', b'=', ..] => (2, PercentEq),
+        [b'&', b'=', ..] => (2, AmpEq),
+        [b'|', b'=', ..] => (2, PipeEq),
+        [b'^', b'=', ..] => (2, CaretEq),
         [b'+', ..] => (1, Plus),
         [b'-', ..] => (1, Minus),
         [b'*', ..] => (1, Star),
@@ -270,6 +283,7 @@ mod tests {
     fn keywords_need_a_whole_word() {
         assert_eq!(kinds("simd for soa comptime &mut f32 usize"), [Simd, For, Soa, Comptime, Amp, Mut, F32, Usize]);
         assert_eq!(kinds("simd_width form _soa f32x4 Fn"), [Ident; 5]);
+        assert_eq!(kinds("extern import u8 external u80"), [Extern, Import, U8, Ident, Ident]);
     }
 
     #[test]
@@ -294,6 +308,10 @@ mod tests {
         assert_eq!(
             kinds("-> - > -= .. . << <= < == = != !"),
             [Arrow, Minus, Gt, MinusEq, DotDot, Dot, Shl, LtEq, Lt, EqEq, Eq, NotEq, Not]
+        );
+        assert_eq!(
+            kinds("&= |= ^= <<= >>= <<< = && &&="),
+            [AmpEq, PipeEq, CaretEq, ShlEq, ShrEq, Shl, Lt, Eq, AndAnd, AndAnd, Eq]
         );
         assert_eq!(kinds("a&&b||c&d|e^f"), [Ident, AndAnd, Ident, OrOr, Ident, Amp, Ident, Pipe, Ident, Caret, Ident]);
     }

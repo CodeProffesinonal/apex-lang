@@ -6,6 +6,8 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Instant;
 
+use crate::source::Source;
+
 const PARTICLES: usize = 100_000;
 const STEPS: usize = 2_000;
 const WARMUP_ROUNDS: usize = 1;
@@ -56,7 +58,7 @@ fn compare(dir: &Path) -> Result<()> {
     }
 
     let empty = dir.join("empty.exe").to_string_lossy().into_owned();
-    crate::clang("clang++", "c++", "int main() {}", &empty, false)?;
+    crate::clang("clang++", "c++", "int main() {}", &[], &empty, false)?;
 
     println!("Running {WARMUP_ROUNDS} warmup and {ROUNDS} timed rounds of {PARTICLES} particles x {STEPS} steps ...");
     println!("{PARALLEL} may use every core, {GPU} the graphics card, the others are held to one core.");
@@ -146,13 +148,14 @@ fn program(dir: &Path, version: usize) -> String {
 
 fn build(name: &str, source: &str, out: &str) -> Result<()> {
     if !name.starts_with("Apex") {
-        return crate::clang("clang++", "c++", source, out, out.ends_with(".s"));
+        return crate::clang("clang++", "c++", source, &[], out, out.ends_with(".s"));
     }
     let path = "benchmarks";
-    let llvm = crate::compile("build", path, source)
-        .map_err(|errors| Error::other(errors.iter().map(|e| e.render(path, source)).collect::<Vec<_>>().join("\n")))?;
+    let source = Source::new(path, source);
+    let llvm = crate::compile("build", path, &source)
+        .map_err(|errors| Error::other(errors.iter().map(|e| source.render(e)).collect::<Vec<_>>().join("\n")))?;
     let llvm = crate::embed_gpu(llvm.expect("`build` always generates code"))?;
-    crate::build_native(&llvm, out)
+    crate::build_native(&llvm, &[], out)
 }
 
 /// Runs a program that prints one number per line.

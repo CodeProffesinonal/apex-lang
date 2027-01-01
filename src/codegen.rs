@@ -22,8 +22,9 @@ use std::rc::Rc;
 
 use crate::ast::{BinaryOp, UnaryOp};
 use crate::comptime::Value;
-use crate::diagnostics::{Span, position};
+use crate::diagnostics::Span;
 use crate::ir::*;
+use crate::source::Source;
 
 /// What differs between operating systems. LLVM drops the parts that a program does not use.
 const SYSTEM: &str = if cfg!(windows) { include_str!("runtime/windows.ll") } else { include_str!("runtime/linux.ll") };
@@ -34,6 +35,7 @@ const NEW_LINE: &str = if cfg!(windows) { "\r\n" } else { "\n" };
 // Functions are named `@apx.<name>`. The second dot keeps these helpers apart from any name a program can use.
 const RUNTIME: &str = r#"
 declare void @exit(i32) noreturn
+declare i32 @atexit(ptr)
 declare noalias ptr @calloc(i64, i64)
 declare void @free(ptr)
 declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
@@ -56,7 +58,6 @@ wait:
   br label %wait
 report:
   call void @apx.os.complain(ptr %message, i64 %a, i64 %b)
-  call void @apx.print.finish()
   call void @exit(i32 101)
   unreachable
 }
@@ -160,7 +161,7 @@ check:
   %all = icmp eq i64 %finished, %chunks
   br i1 %all, label %done, label %wait
 wait:
-  call void @apx.rt.wait(ptr @apx.rt.finished, i64 %finished)
+  %rounds = call i64 @apx.rt.wait(ptr @apx.rt.finished, i64 %finished, i64 20000)
   br label %check
 done:
   store i8 0, ptr @apx.rt.busy
@@ -237,10 +238,16 @@ end:
 }
 
 ; Returns once the value at `%address` is no longer `%old`. Loops often follow each other closely and waking a sleeping
-; thread is slow, so this first watches the value for a moment. With a tenth of that time, short loops took 20 times as
-; long on Linux: while the main thread woke some threads, the others fell asleep.
-define internal void @apx.rt.wait(ptr %address, i64 %old) {
+; thread is slow, so this first watches the value for a moment, for up to `%rounds`. With a tenth of 20000, short loops
+; took 20 times as long on Linux: while the main thread woke some threads, the others fell asleep.
+;
+; Also returns how many rounds the next wait is worth. In a program that waits for something else between its loops, such
+; as the next frame on the screen, watching only keeps all cores busy for nothing. So a long wait, of about a millisecond,
+; halves the rounds, and every short one adds a few. Falling faster is worse: now and then the system pauses a thread, and
+; that one long wait would make it sleep through the next loops.
+define internal i64 @apx.rt.wait(ptr %address, i64 %old, i64 %rounds) {
 entry:
+  %begin = call i64 @llvm.readcyclecounter()
   br label %watch
 watch:
   %round = phi i64 [ 0, %entry ], [ %round.next, %pause ]
@@ -250,7 +257,7 @@ watch:
 pause:
   call void @llvm.x86.sse2.pause()
   %round.next = add i64 %round, 1
-  %again = icmp ult i64 %round.next, 20000
+  %again = icmp ult i64 %round.next, %rounds
   br i1 %again, label %watch, label %sleep
 sleep:
   call void @apx.os.sleep(ptr %address, i64 %old)
@@ -258,7 +265,14 @@ sleep:
   %woken = icmp ne i64 %then, %old
   br i1 %woken, label %end, label %sleep
 end:
-  ret void
+  %over = call i64 @llvm.readcyclecounter()
+  %spent = sub i64 %over, %begin
+  %short = icmp ult i64 %spent, 2000000
+  %more = add i64 %rounds, 1000
+  %most = call i64 @llvm.umin.i64(i64 %more, i64 20000)
+  %fewer = lshr i64 %rounds, 1
+  %next = select i1 %short, i64 %most, i64 %fewer
+  ret i64 %next
 }
 
 ; Works on every loop whose number appears at `%bell`.
@@ -267,7 +281,8 @@ entry:
   br label %loop
 loop:
   %seen = phi i64 [ 0, %entry ], [ %generation, %loop ]
-  call void @apx.rt.wait(ptr %bell, i64 %seen)
+  %rounds = phi i64 [ 20000, %entry ], [ %rounds.next, %loop ]
+  %rounds.next = call i64 @apx.rt.wait(ptr %bell, i64 %seen, i64 %rounds)
   %generation = load atomic i64, ptr %bell acquire, align 8
   call void @apx.rt.work(i64 %generation, i64 %first, i1 false)
   br label %loop
@@ -384,6 +399,8 @@ pub struct Code {
     pub host: String,
     /// The `gpu for` loops, to be compiled to PTX.
     pub gpu: Option<String>,
+    /// What the linker has to add for `extern` functions.
+    pub libraries: Vec<Rc<str>>,
 }
 
 impl Code {
@@ -393,14 +410,14 @@ impl Code {
     }
 }
 
-/// `path` and `src` are only used for the locations in runtime error messages.
-pub fn generate(module: &TypedModule, path: &str, src: &str) -> Code {
-    let mut output = Output::new(path, src, false);
+/// `source` is only used for the locations in runtime error messages.
+pub fn generate(module: &TypedModule, path: &str, source: &Source) -> Code {
+    let mut output = Output::new(source, false);
     let functions = &module.functions;
     output.starters = reaching(functions, TypedStmt::starts_gpu);
     output.loopers = reaching(functions, TypedStmt::has_loop);
     // A function that returns a `soa` only ever runs inside the compiler.
-    for f in module.functions.iter().filter(|f| !matches!(f.ret.base, Base::Soa { .. })) {
+    for f in module.functions.iter().filter(|f| !f.external && !matches!(f.ret.base, Base::Soa { .. })) {
         Writer::new(module, f, &mut output).function();
     }
     let mut gpu = output.gpu.take();
@@ -434,6 +451,13 @@ pub fn generate(module: &TypedModule, path: &str, src: &str) -> Code {
         out += include_str!("runtime/gpu.ll");
         gpu_tables(gpu, &mut out);
     }
+    for f in module.functions.iter().filter(|f| f.external) {
+        // The runtime may need the same one, and LLVM wants to hear about it only once.
+        if !out.contains(&format!(" @{}(", f.name)) {
+            let params: Vec<_> = f.locals.iter().map(|param| c_type(module, param.ty)).collect();
+            writeln!(out, "declare {} @{}({})", value_type(module, f.ret), f.name, params.join(", ")).unwrap();
+        }
+    }
     out += &output.texts;
     out += &output.functions;
     if let Some(main) = module.functions.iter().find(|f| f.name == "main") {
@@ -441,14 +465,17 @@ pub fn generate(module: &TypedModule, path: &str, src: &str) -> Code {
         if output.strings.keys().any(|text| !text.is_ascii()) {
             out += "  call void @apx.os.utf8()\n";
         }
+        // The first one runs last, so this also writes what the program prints when C stops it, or calls it at the end.
+        out += "  %registered = call i32 @atexit(ptr @apx.print.finish)\n";
         out += match main.ret.base {
-            Base::Nothing => "  call void @apx.main()\n  call void @apx.print.finish()\n  ret i32 0\n}\n",
-            _ => "  %code = call i32 @apx.main()\n  call void @apx.print.finish()\n  ret i32 %code\n}\n",
+            Base::Nothing => "  call void @apx.main()\n  ret i32 0\n}\n",
+            _ => "  %code = call i32 @apx.main()\n  ret i32 %code\n}\n",
         };
     }
     out += METADATA;
     out += &output.loops;
-    Code { host: out, gpu: gpu.map(|mut gpu| device_module(module, &mut gpu)) }
+    let gpu = gpu.map(|mut gpu| device_module(module, &mut gpu));
+    Code { host: out, gpu, libraries: module.libraries.clone() }
 }
 
 /// The functions for which `test` holds for some statement, given the functions found so far.
@@ -523,7 +550,7 @@ fn gpu_tables(gpu: &Output, out: &mut String) {
             kernel.careful || reachable(kernel).iter().any(|id| gpu.called[id].careful || recursive.contains(id));
         writeln!(out, "@apx.gpu.careful.{i} = private constant i1 {careful}").unwrap();
     }
-    for (ty, float) in [("i32", ""), ("i64", ""), ("float", "f"), ("double", "f")] {
+    for (ty, float) in [("i8", ""), ("i32", ""), ("i64", ""), ("float", "f"), ("double", "f")] {
         for (op, neutral) in [("add", ["0", "-0.0"]), ("mul", ["1", "1.0"])] {
             let neutral = neutral[float.len()];
             // In pairs, then pairs of pairs: always the same order, and more exact than one after the other.
@@ -610,8 +637,8 @@ fn intrinsic(function: Math, ty: Ty) -> &'static str {
         (Math::Min, Base::F32 | Base::F64) => "minnum",
         (Math::Max, Base::F32 | Base::F64) => "maxnum",
         (Math::Abs, _) => "abs",
-        (Math::Min, Base::Usize) => "umin",
-        (Math::Max, Base::Usize) => "umax",
+        (Math::Min, Base::U8 | Base::Usize) => "umin",
+        (Math::Max, Base::U8 | Base::Usize) => "umax",
         (Math::Min, _) => "smin",
         (Math::Max, _) => "smax",
     }
@@ -626,7 +653,7 @@ fn has_fma() -> bool {
 }
 
 fn math_declarations() -> String {
-    let mut out = String::new();
+    let mut out = String::from("declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64)\n");
     for (ty, bits) in [("float", "f32"), ("double", "f64")] {
         for name in ["sqrt", "fabs", "floor", "ceil", "sin", "cos", "exp", "log"] {
             writeln!(out, "declare {ty} @llvm.{name}.{bits}({ty})").unwrap();
@@ -641,7 +668,7 @@ fn math_declarations() -> String {
             writeln!(out, "declare {int} @llvm.fpto{kind}.sat.{int}.{bits}({ty})").unwrap();
         }
     }
-    for ty in ["i32", "i64"] {
+    for ty in ["i8", "i32", "i64"] {
         for name in ["smin", "smax", "umin", "umax"] {
             writeln!(out, "declare {ty} @llvm.{name}.{ty}({ty}, {ty})").unwrap();
         }
@@ -696,6 +723,7 @@ fn value_type(module: &TypedModule, ty: Ty) -> String {
     }
     match ty.base {
         Base::Nothing => "void".into(),
+        Base::U8 => "i8".into(),
         Base::I32 => "i32".into(),
         Base::I64 | Base::Usize => "i64".into(),
         Base::F32 => "float".into(),
@@ -707,6 +735,11 @@ fn value_type(module: &TypedModule, ty: Ty) -> String {
     }
 }
 
+/// How C passes this to a function.
+fn c_type(module: &TypedModule, ty: Ty) -> String {
+    if ty == Ty::U8 { "i8 zeroext".into() } else { value_type(module, ty) }
+}
+
 /// Like C, a `bool` takes a whole byte in memory, so columns of them can be vectorized.
 fn memory_type(module: &TypedModule, ty: Ty) -> String {
     if ty == Ty::BOOL { "i8".into() } else { value_type(module, ty) }
@@ -716,7 +749,7 @@ fn memory_type(module: &TypedModule, ty: Ty) -> String {
 fn align(module: &TypedModule, ty: Ty) -> u64 {
     match ty.base {
         _ if ty.by != By::Value => 8,
-        Base::Bool | Base::Nothing => 1,
+        Base::U8 | Base::Bool | Base::Nothing => 1,
         Base::I32 | Base::F32 => 4,
         Base::Struct(id) => module.structs[id].fields.iter().map(|f| align(module, f.ty)).max().unwrap_or(1),
         _ => 8,
@@ -750,8 +783,7 @@ struct Output<'m> {
     /// Functions for the CPU that print what a `print` on the GPU has left behind.
     printers: String,
     next_printer: usize,
-    path: &'m str,
-    src: &'m str,
+    source: &'m Source,
     /// Error messages and string literals, as global constants.
     texts: String,
     next_text: usize,
@@ -767,7 +799,7 @@ struct Output<'m> {
 }
 
 impl<'m> Output<'m> {
-    fn new(path: &'m str, src: &'m str, device: bool) -> Self {
+    fn new(source: &'m Source, device: bool) -> Self {
         Output {
             device,
             gpu: None,
@@ -779,8 +811,7 @@ impl<'m> Output<'m> {
             local_bytes: 0,
             printers: String::new(),
             next_printer: 0,
-            path,
-            src,
+            source,
             texts: String::new(),
             next_text: 0,
             strings: HashMap::new(),
@@ -794,8 +825,8 @@ impl<'m> Output<'m> {
 
     /// `message` is a `printf` format that may use two integers. Returns the constant's name.
     fn error(&mut self, message: &str, span: Span) -> String {
-        let (line, col) = position(self.src, span.start);
-        self.text(&format!("error: {message}\n --> {}:{line}:{col}\n", self.path.replace('%', "%%")))
+        let (path, line, col) = self.source.locate(span.start);
+        self.text(&format!("error: {message}\n --> {}:{line}:{col}\n", path.replace('%', "%%")))
     }
 
     fn text(&mut self, text: &str) -> String {
@@ -843,8 +874,8 @@ struct Ahead {
     lets: Vec<(LocalId, TypedExpr)>,
     /// Variables that something inside can change.
     changed: Vec<LocalId>,
-    /// Every index that is checked, with the length it has to stay below.
-    indexes: Vec<(TypedExpr, String)>,
+    /// Every index that is checked, with the `soa` it is for and the length it has to stay below.
+    indexes: Vec<(TypedExpr, LocalId, String)>,
 }
 
 /// Writes one function.
@@ -869,6 +900,8 @@ struct Writer<'w, 'm> {
     /// Bytes for `soa`s on the stack so far.
     stack_bytes: u64,
     jumps: Vec<Jump>,
+    /// In a `parallel for`: the `soa`s in which each pass has a row of its own, the loop's index and the length of a row.
+    rows: Vec<(LocalId, LocalId, TypedExpr)>,
     in_simd: bool,
     /// Inside a loop that is marked with `vector`.
     vector: bool,
@@ -900,6 +933,7 @@ impl<'w, 'm> Writer<'w, 'm> {
             buffers: 0,
             stack_bytes: 0,
             jumps: Vec::new(),
+            rows: Vec::new(),
             in_simd: false,
             vector: false,
             ahead: None,
@@ -991,7 +1025,12 @@ impl<'w, 'm> Writer<'w, 'm> {
         }
         let (kind, name) = (if f.comptime { "comptime fn" } else { "fn" }, f.name);
         let ret = self.value_type(f.ret);
-        let scope = if self.output.device { "internal " } else { "" };
+        let scope = match f.ret {
+            _ if self.output.device => "internal ",
+            // C may rely on this if it is the one to call.
+            Ty::U8 => "zeroext ",
+            _ => "",
+        };
         self.finish(&format!("; {kind} {name}\ndefine {scope}{ret} @apx.{name}({})", params.join(", ")));
     }
 
@@ -1186,9 +1225,12 @@ impl<'w, 'm> Writer<'w, 'm> {
                 self.jump(&test);
                 self.start_block(end);
             }
-            TypedStmt::For { index, start, end, body, simd, reductions, parallel, gpu, vector } => {
+            TypedStmt::For { index, start, end, body, simd, reductions, parallel, rows, gpu, vector } => {
                 let range = [self.expr(start), self.expr(end)];
                 self.vector = *vector;
+                if parallel.is_some() {
+                    self.rows = rows.iter().map(|(soa, length)| (*soa, *index, length.clone())).collect();
+                }
                 match parallel {
                     // Inside of another one, where every thread is busy already.
                     _ if self.output.device => self.counted_loop(*index, &range, None, |w| w.stmts(body)),
@@ -1196,6 +1238,9 @@ impl<'w, 'm> Writer<'w, 'm> {
                     Some(captures) => self.parallel_loop(*index, &range, body, *simd, reductions, captures),
                     None if *simd => self.simd_loop(*index, &range, body, reductions),
                     None => self.ordinary_loop(*index, &range, body),
+                }
+                if parallel.is_some() {
+                    self.rows.clear();
                 }
                 self.vector = false;
             }
@@ -1210,12 +1255,12 @@ impl<'w, 'm> Writer<'w, 'm> {
     }
 
     fn let_stmt(&mut self, local: LocalId, value: &TypedExpr) {
-        if matches!(value.kind, TypedExprKind::Soa) {
+        if matches!(value.kind, TypedExprKind::Soa(_)) {
             // In a copy of the loop, its columns would get the same names again.
             self.ahead = None;
         }
         match (&value.kind, value.ty) {
-            (TypedExprKind::Soa, Ty { base: Base::Soa { element, len: Some(n) }, .. }) if self.output.device => {
+            (TypedExprKind::Soa(_), Ty { base: Base::Soa { element, len: Some(n) }, .. }) if self.output.device => {
                 let (columns, _) = self.column_names(local, element);
                 let sizes: Vec<_> =
                     (0..columns.len()).map(|field| align(self.module, self.field_type(element, field))).collect();
@@ -1233,7 +1278,9 @@ impl<'w, 'm> Writer<'w, 'm> {
                 }
                 self.slots.insert(local, Slot::Columns { columns, len: n.to_string() });
             }
-            (TypedExprKind::Soa, Ty { base: Base::Soa { element, len: Some(n) }, .. }) if self.on_stack(element, n) => {
+            (TypedExprKind::Soa(_), Ty { base: Base::Soa { element, len: Some(n) }, .. })
+                if self.on_stack(element, n) =>
+            {
                 let (columns, _) = self.column_names(local, element);
                 for (field, column) in columns.iter().enumerate() {
                     let bytes = n * align(self.module, self.field_type(element, field));
@@ -1242,10 +1289,21 @@ impl<'w, 'm> Writer<'w, 'm> {
                 }
                 self.slots.insert(local, Slot::Columns { columns, len: n.to_string() });
             }
-            (TypedExprKind::Soa, Ty { base: Base::Soa { element, len: Some(n) }, .. }) => {
+            (TypedExprKind::Soa(from), Ty { base: Base::Soa { element, len }, .. }) => {
+                let count = from.as_ref().map(|from| {
+                    let count = self.expr(from);
+                    // The same limit as for constants.
+                    let fits = self.value(&format!("icmp ule i64 {count}, {}", 1u64 << 48));
+                    self.require(&fits, "a `soa` cannot have a length of %llu", [&count, "0"], from.span);
+                    count
+                });
                 let (columns, _) = self.column_names(local, element);
                 for (field, column) in columns.iter().enumerate() {
-                    let bytes = n * align(self.module, self.field_type(element, field));
+                    let size = align(self.module, self.field_type(element, field));
+                    let bytes = match &count {
+                        Some(count) => self.value(&format!("mul i64 {count}, {size}")),
+                        None => (len.expect("the length is in one of the two") * size).to_string(),
+                    };
                     // Nine cache lines apart. In a small loop that runs over and over, one line apart was 10% slower.
                     let stagger = self.buffers * 9 % 64 * 64;
                     self.buffers += 1;
@@ -1254,7 +1312,8 @@ impl<'w, 'm> Writer<'w, 'm> {
                     ));
                 }
                 self.owned.last_mut().expect("inside a block").extend(columns.iter().cloned());
-                self.slots.insert(local, Slot::Columns { columns, len: n.to_string() });
+                let len = count.or(len.map(|n| n.to_string())).expect("the length is in one of the two");
+                self.slots.insert(local, Slot::Columns { columns, len });
             }
             (TypedExprKind::Borrow(place), Ty { base: Base::Soa { .. }, .. }) => {
                 let (columns, len) = self.columns(place);
@@ -1358,7 +1417,7 @@ impl<'w, 'm> Writer<'w, 'm> {
         self.jump(&test);
         self.start_block(test.clone());
         let at = self.load(&slot, ty);
-        let less = if ty == Ty::USIZE { "ult" } else { "slt" };
+        let less = if ty.is_unsigned() { "ult" } else { "slt" };
         let more = self.value(&format!("icmp {less} {ty_name} {at}, {stop}"));
         self.branch(&more, &inside, &end);
 
@@ -1450,7 +1509,7 @@ impl<'w, 'm> Writer<'w, 'm> {
             let moves = if changed.contains(local) { None } else { moves(value, index, &inside) };
             inside.insert(*local, moves);
         }
-        let known: Vec<_> = indexes.iter().map(|(e, _)| moves(e, index, &inside).is_some()).collect();
+        let known: Vec<_> = indexes.iter().map(|(e, ..)| moves(e, index, &inside).is_some()).collect();
         if !known.contains(&true) {
             return None;
         }
@@ -1469,17 +1528,25 @@ impl<'w, 'm> Writer<'w, 'm> {
                 self.store(&slot, ty, &value);
             }
             let known = indexes.iter().zip(&known).filter(|(_, known)| **known);
-            known.map(|((e, _), _)| self.expr(e)).collect::<Vec<_>>()
+            let at = known.map(|((e, soa, _), _)| {
+                let at = self.expr(e);
+                let in_row = self.in_row(*soa, &at).map(|(fits, _)| fits);
+                (at, in_row)
+            });
+            at.collect::<Vec<_>>()
         });
 
         // Fewer than 2^32 steps of at most 2^31 cannot go all the way around the 64 bits. So if the first and the last
-        // index are in range, all others lie between them.
+        // index are in range, all others lie between them. The same goes for the row of a pass.
         let (_, count) = self.passes(ty, [start, stop]);
         let none = self.value(&format!("icmp eq i64 {count}, 0"));
         let mut all = self.value(&format!("icmp ult i64 {count}, 4294967296"));
-        let lens = indexes.iter().zip(&known).filter(|(_, known)| **known).map(|((_, len), _)| len.as_str());
+        let lens = indexes.iter().zip(&known).filter(|(_, known)| **known).map(|((_, _, len), _)| len.as_str());
         for (i, len) in lens.enumerate() {
-            let [first, second, last] = [0, 1, 2].map(|pass: usize| passes[pass][i].as_str());
+            for fits in [0, 2].iter().filter_map(|pass: &usize| passes[*pass][i].1.as_ref()) {
+                all = self.value(&format!("and i1 {all}, {fits}"));
+            }
+            let [first, second, last] = [0, 1, 2].map(|pass: usize| passes[pass][i].0.as_str());
             let step = self.value(&format!("sub i64 {second}, {first}"));
             let step = self.value(&format!("add i64 {step}, 2147483648"));
             for (value, limit) in [(step.as_str(), "4294967296"), (first, len), (last, len)] {
@@ -1511,7 +1578,7 @@ impl<'w, 'm> Writer<'w, 'm> {
             writeln!(self.out, "  ; simd for, reductions: [{}]", names.join(", ")).unwrap();
         }
         let at = self.load(&counter, ty);
-        let (less, no_wrap) = if ty == Ty::USIZE { ("ult", "nuw") } else { ("slt", "nsw") };
+        let (less, no_wrap) = if ty.is_unsigned() { ("ult", "nuw") } else { ("slt", "nsw") };
         let more = self.value(&format!("icmp {less} {} {at}, {stop}", self.value_type(ty)));
         self.branch(&more, &inside, &end);
 
@@ -1571,6 +1638,7 @@ impl<'w, 'm> Writer<'w, 'm> {
         // The borrow checker made sure that nothing the loop writes can also be reached through something else.
         let mut chunk = Writer::new(self.module, f, self.output);
         chunk.vector = self.vector;
+        chunk.rows = self.rows.clone();
         let mut params: Vec<_> = captures.iter().flat_map(|&id| chunk.param(id, " noalias")).collect();
         params.extend(["start", "stop"].map(|end| format!("{index_type} %range.{end}")));
         params.extend(results.iter().map(|results| format!("ptr noalias {results}")));
@@ -1655,7 +1723,7 @@ impl<'w, 'm> Writer<'w, 'm> {
 
     /// First index of a range as `i64`, and how many passes it takes.
     fn passes(&mut self, ty: Ty, [start, stop]: [&str; 2]) -> (String, String) {
-        let less = if ty == Ty::USIZE { "ult" } else { "slt" };
+        let less = if ty.is_unsigned() { "ult" } else { "slt" };
         let any = self.value(&format!("icmp {less} {} {start}, {stop}", self.value_type(ty)));
         let [first, last] = [start, stop].map(|n| self.cast(n, ty, Ty::value(Base::I64)));
         let distance = self.value(&format!("sub i64 {last}, {first}"));
@@ -1780,12 +1848,13 @@ impl<'w, 'm> Writer<'w, 'm> {
         used: &[LocalId],
     ) -> (usize, BTreeSet<(LocalId, usize)>) {
         let f = self.function;
-        let (path, src) = (self.output.path, self.output.src);
-        let device = self.output.gpu.get_or_insert_with(|| Box::new(Output::new(path, src, true)));
+        let source = self.output.source;
+        let device = self.output.gpu.get_or_insert_with(|| Box::new(Output::new(source, true)));
         let id = device.next_parallel;
         device.next_parallel += 1;
 
         let mut kernel = Writer::new(self.module, f, device);
+        kernel.rows = self.rows.clone();
         let mut params = vec!["i64 %thread.first".to_string()];
         for &id in used {
             let ty = f.locals[id].ty;
@@ -1904,12 +1973,36 @@ impl<'w, 'm> Writer<'w, 'm> {
         let at = self.expr(index);
         if !self.in_simd && !self.known.next().unwrap_or(false) {
             if let Some(ahead) = &mut self.ahead {
-                ahead.indexes.push((index.clone(), len.clone()));
+                ahead.indexes.push((index.clone(), place.root, len.clone()));
             }
             let ok = self.value(&format!("icmp ult i64 {at}, {len}"));
             self.require(&ok, "index %llu is out of range for length %llu", [&at, &len], index.span);
+            if let Some((ok, start)) = self.in_row(place.root, &at) {
+                let message = "index %llu is not in the row of this pass, which starts at %llu";
+                self.require(&ok, message, [&at, &start], index.span);
+            }
         }
         (columns, at)
+    }
+
+    /// Whether the index `at` is in the row that belongs to this pass of a `parallel for`, and where the row starts. `None`
+    /// if the `soa` is not divided into rows.
+    fn in_row(&mut self, soa: LocalId, at: &str) -> Option<(String, String)> {
+        let (_, index, length) = self.rows.iter().find(|(row_of, ..)| *row_of == soa)?.clone();
+        let (slot, ty) = self.number(index);
+        let pass = self.load(&slot, ty);
+        let pass = self.cast(&pass, ty, Ty::USIZE);
+        let value = self.expr(&length);
+        let length = self.cast(&value, length.ty, Ty::USIZE);
+        // Rows that start beyond 2^64 would end up on top of the first ones.
+        let product = self.value(&format!("call {{ i64, i1 }} @llvm.umul.with.overflow.i64(i64 {pass}, i64 {length})"));
+        let start = self.value(&format!("extractvalue {{ i64, i1 }} {product}, 0"));
+        let wraps = self.value(&format!("extractvalue {{ i64, i1 }} {product}, 1"));
+        let offset = self.value(&format!("sub i64 {at}, {start}"));
+        let before_end = self.value(&format!("icmp ult i64 {offset}, {length}"));
+        let after_start = self.value(&format!("icmp uge i64 {at}, {start}"));
+        let inside = self.value(&format!("and i1 {before_end}, {after_start}"));
+        Some((self.value(&format!("select i1 {wraps}, i1 false, i1 {inside}")), start))
     }
 
     /// Address of anything but a whole `soa` or `soa` element. `write`: it may be used to change the value.
@@ -1969,7 +2062,7 @@ impl<'w, 'm> Writer<'w, 'm> {
                 self.address(place, e.ty.by == By::Mut)
             }
             TypedExprKind::SoaLen(place) => self.columns(place).1,
-            TypedExprKind::Soa => unreachable!("only appears in a `let`"),
+            TypedExprKind::Soa(_) => unreachable!("only appears in a `let`"),
             TypedExprKind::Unary(op, x) => {
                 let ty = self.value_type(x.ty);
                 let x_value = self.expr(x);
@@ -1996,6 +2089,10 @@ impl<'w, 'm> Writer<'w, 'm> {
             }
             TypedExprKind::Binary(op, l, r) => {
                 let (left, right) = (self.expr(l), self.expr(r));
+                if l.ty == Ty::STR {
+                    let order = self.value(&format!("call i32 @strcmp(ptr {left}, ptr {right})"));
+                    return self.binary(*op, Ty::value(Base::I32), &order, "0", "", e.span);
+                }
                 self.binary(*op, l.ty, &left, &right, "", e.span)
             }
             TypedExprKind::Cast(x) => {
@@ -2003,6 +2100,13 @@ impl<'w, 'm> Writer<'w, 'm> {
                 self.cast(&value, x.ty, e.ty)
             }
             TypedExprKind::Call(id, args) => self.call(*id, args),
+            TypedExprKind::Function(id) => {
+                let f = &self.module.functions[*id];
+                let prefix = if f.external { "" } else { "apx." };
+                self.value(&format!("ptrtoint ptr @{prefix}{} to i64", f.name))
+            }
+            // LLVM's `abs` is for signed numbers.
+            TypedExprKind::Math(Math::Abs, args) if e.ty.is_unsigned() => self.expr(&args[0]),
             TypedExprKind::Math(function, args) => {
                 let ty = self.value_type(e.ty);
                 let slow = function.is_slow(args);
@@ -2031,6 +2135,28 @@ impl<'w, 'm> Writer<'w, 'm> {
                     self.out += &code;
                 }
                 String::new()
+            }
+            TypedExprKind::PrintTo(to, args) => {
+                let TypedExprKind::Borrow(place) = &to.kind else { unreachable!("sema only allows a borrow") };
+                let (columns, size) = self.columns(place);
+                self.touch(&columns[0], true);
+                let values: Vec<_> = args.iter().map(|x| (self.expr(x), x.ty)).collect();
+                self.print_to(&format!("ptr {}, i64 {size}", columns[0]), &values)
+            }
+            TypedExprKind::If(parts) => {
+                let [cond, then, otherwise] = &**parts;
+                let [yes, no, end] = ["value.then", "value.else", "value.end"].map(|name| self.new_label(name));
+                let cond = self.expr(cond);
+                self.branch(&cond, &yes, &no);
+                let [a, b] = [(yes, then), (no, otherwise)].map(|(label, value)| {
+                    self.start_block(label);
+                    let value = self.expr(value);
+                    let from = self.block.clone();
+                    self.jump(&end);
+                    format!("[ {value}, %{from} ]")
+                });
+                self.start_block(end);
+                self.value(&format!("phi {} {a}, {b}", self.value_type(e.ty)))
             }
             TypedExprKind::Struct(fields) => {
                 let name = self.value_type(e.ty);
@@ -2061,21 +2187,50 @@ impl<'w, 'm> Writer<'w, 'm> {
                 true => 32,
                 false => NEW_LINE.bytes().rev().fold(0, |all, b| all << 8 | b as u16),
             };
-            let (function, operands) = match ty.base {
-                Base::Bool => {
-                    let word = self.value(&format!("select i1 {value}, ptr @apx.rt.true, ptr @apx.rt.false"));
-                    ("text", format!("ptr {word}"))
-                }
-                Base::Str => ("text", format!("ptr {value}")),
-                Base::F32 => ("float", format!("double {}, i64 7", self.cast(value, *ty, Ty::value(Base::F64)))),
-                Base::F64 => ("float", format!("double {value}, i64 15")),
-                Base::Usize => ("usize", format!("i64 {value}")),
-                _ => ("i64", format!("i64 {}", self.cast(value, *ty, Ty::value(Base::I64)))),
-            };
+            let (function, operands) = self.printer(value, *ty);
             self.line(&format!("call void @apx.print.{function}({operands}, i16 {after})"));
         }
         self.line("call void @apx.print.end()");
         std::mem::replace(&mut self.out, before)
+    }
+
+    /// The function in `runtime/print.ll` for a value, and its operands apart from the last one.
+    fn printer(&mut self, value: &str, ty: Ty) -> (&'static str, String) {
+        match ty.base {
+            Base::Bool => {
+                let word = self.value(&format!("select i1 {value}, ptr @apx.rt.true, ptr @apx.rt.false"));
+                ("text", format!("ptr {word}"))
+            }
+            Base::Str => ("text", format!("ptr {value}")),
+            Base::F32 => ("float", format!("double {}, i64 7", self.cast(value, ty, Ty::value(Base::F64)))),
+            Base::F64 => ("float", format!("double {value}, i64 15")),
+            Base::Usize => ("usize", format!("i64 {value}")),
+            _ => ("i64", format!("i64 {}", self.cast(value, ty, Ty::value(Base::I64)))),
+        }
+    }
+
+    /// Writes the values to memory, with a space between them. `to` has its address and size. Returns how many bytes
+    /// are used.
+    fn print_to(&mut self, to: &str, values: &[(String, Ty)]) -> String {
+        self.line("call void @apx.print.begin()");
+        let mut used = "0".to_string();
+        for (i, (value, ty)) in values.iter().enumerate() {
+            if i > 0 {
+                used = self.value(&format!("call i64 @apx.print.add({to}, i64 {used}, ptr @apx.print.space, i64 1)"));
+            }
+            let (function, operands) = self.printer(value, *ty);
+            used = if function == "text" {
+                // Can be longer than the buffer that numbers go through.
+                let bytes = self.value(&format!("call i64 @strlen({operands})"));
+                self.value(&format!("call i64 @apx.print.add({to}, i64 {used}, {operands}, i64 {bytes})"))
+            } else {
+                let mark = self.value("call i64 @apx.print.mark()");
+                self.line(&format!("call void @apx.print.{function}({operands}, i16 32)"));
+                self.value(&format!("call i64 @apx.print.move({to}, i64 {used}, i64 {mark})"))
+            };
+        }
+        self.line("call void @apx.print.unlock()");
+        used
     }
 
     /// Leaves the number of a function and the values it should print in a buffer that the CPU reads after the loop.
@@ -2134,18 +2289,22 @@ impl<'w, 'm> Writer<'w, 'm> {
                         columns.iter().for_each(|column| self.touch(column, arg.ty.by == By::Mut));
                     }
                     operands.extend(columns.iter().map(|column| format!("ptr {column}")));
-                    operands.push(format!("i64 {len}"));
+                    if !callee.external {
+                        operands.push(format!("i64 {len}"));
+                    }
                 }
                 _ => {
                     let value = self.expr(arg);
-                    operands.push(format!("{} {value}", self.value_type(arg.ty)));
+                    let ty = if callee.external { c_type(self.module, arg.ty) } else { self.value_type(arg.ty) };
+                    operands.push(format!("{ty} {value}"));
                 }
             }
         }
         // A loop only vectorizes once every call in it is inlined.
         let inline = if self.for_simd() { " alwaysinline" } else { "" };
-        let call =
-            format!("call {} @apx.{}({}){inline}", self.value_type(callee.ret), callee.name, operands.join(", "));
+        let prefix = if callee.external { "" } else { "apx." };
+        let ret = self.value_type(callee.ret);
+        let call = format!("call {ret} @{prefix}{}({}){inline}", callee.name, operands.join(", "));
         if callee.ret.base == Base::Nothing {
             self.line(&call);
             return String::new();
@@ -2188,7 +2347,7 @@ impl<'w, 'm> Writer<'w, 'm> {
             return self.value(&format!("{instruction} {flags}{name} {l}, {r}"));
         }
 
-        let signed = ty != Ty::USIZE && ty != Ty::BOOL;
+        let signed = !ty.is_unsigned() && ty != Ty::BOOL;
         if matches!(op, Div | Rem) {
             // Kept inside `simd for` too: x86 has no SIMD integer division, so the check costs no vectorization.
             let ok = self.value(&format!("icmp ne {name} {r}, 0"));
@@ -2203,7 +2362,7 @@ impl<'w, 'm> Writer<'w, 'm> {
         }
         let mut r = r.to_string();
         if matches!(op, Shl | Shr) {
-            r = self.value(&format!("and {name} {r}, {}", if ty.base == Base::I32 { 31 } else { 63 }));
+            r = self.value(&format!("and {name} {r}, {}", ty.bits() - 1));
         }
         let instruction = match (op, signed) {
             (Add, _) => "add",
@@ -2242,13 +2401,20 @@ impl<'w, 'm> Writer<'w, 'm> {
             (true, false) if vector => return self.float_to_int_in_vectors(value, from, to),
             (false, true) if vector => return self.usize_to_f32_in_vectors(value),
             (true, true) => if b == "double" { "fpext" } else { "fptrunc" }.to_string(),
+            // `fptoui` has no result for numbers that do not fit. Within these limits, LLVM can do it in vectors.
+            (true, false) if to == Ty::U8 => {
+                let low = self.limit(value, &a, "ogt", "0.0");
+                let inside = self.limit(&low, &a, "olt", "255.0");
+                let whole = self.value(&format!("fptosi {a} {inside} to i32"));
+                return self.value(&format!("trunc i32 {whole} to i8"));
+            }
             (true, false) => {
                 let kind = if to == Ty::USIZE { "ui" } else { "si" };
                 let bits = if a == "float" { "f32" } else { "f64" };
                 return self.value(&format!("call {b} @llvm.fpto{kind}.sat.{b}.{bits}({a} {value})"));
             }
-            (false, true) => if from == Ty::USIZE { "uitofp" } else { "sitofp" }.to_string(),
-            (false, false) if from == Ty::BOOL => "zext".into(),
+            (false, true) => if from.is_unsigned() { "uitofp" } else { "sitofp" }.to_string(),
+            (false, false) if from == Ty::BOOL || from == Ty::U8 => "zext".into(),
             (false, false) => if b == "i64" { "sext" } else { "trunc" }.to_string(),
         };
         self.value(&format!("{instruction} {a} {value} to {b}"))
@@ -2322,10 +2488,10 @@ fn moves(e: &TypedExpr, index: LocalId, inside: &HashMap<LocalId, Option<bool>>)
             let in_struct = place.path.iter().all(|step| matches!(step, Step::Deref | Step::Field(_)));
             (in_struct && !inside.contains_key(&place.root)).then_some(false)
         }
-        // An `i32` wraps around earlier than an index does, except for the loop's own.
+        // Smaller types wrap around earlier than an index does, except for the loop's own.
         TypedExprKind::Cast(x) => of(x).filter(|moves| {
             let own = matches!(&x.kind, TypedExprKind::Load(place) if place.root == index);
-            !moves || e.ty.base != Base::I32 && (own || x.ty.base != Base::I32)
+            !moves || e.ty.bits() == 64 && (own || x.ty.bits() == 64)
         }),
         TypedExprKind::Binary(BinaryOp::Add | BinaryOp::Sub, l, r) => Some(of(l)? | of(r)?),
         TypedExprKind::Binary(BinaryOp::Mul, l, r) => match (of(l)?, of(r)?) {

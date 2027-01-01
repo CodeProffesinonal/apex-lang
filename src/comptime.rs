@@ -278,8 +278,12 @@ impl<'src> Machine<'_, 'src> {
                 let address = self.address(place)?;
                 Value::Int(self.len(&address) as i128)
             }
-            TypedExprKind::Soa => {
-                let Base::Soa { element, len: Some(len) } = e.ty.base else { unreachable!("sema checked this") };
+            TypedExprKind::Soa(from) => {
+                let Base::Soa { element, len } = e.ty.base else { unreachable!("sema checked this") };
+                let len = match from {
+                    Some(from) => self.int(from)? as u64,
+                    None => len.expect("the length is in one of the two"),
+                };
                 let zeros: Vec<Value> = self.source.fields(element).iter().map(|f| zero(f.ty)).collect();
                 // One value takes about as much memory as 16 steps take time.
                 self.spend(len.saturating_mul(16 * zeros.len().max(1) as u64), e.span)?;
@@ -301,6 +305,11 @@ impl<'src> Machine<'_, 'src> {
                 let (left, right) = (self.eval(l)?, self.eval(r)?);
                 binary(*op, l.ty, left, right, e.span)?
             }
+            TypedExprKind::If(parts) => {
+                let [cond, then, otherwise] = &**parts;
+                let chosen = if self.is_true(cond)? { then } else { otherwise };
+                self.eval(chosen)?
+            }
             TypedExprKind::Cast(x) => cast(self.eval(x)?, e.ty),
             TypedExprKind::Call(id, args) => {
                 if self.frames.len() >= MAX_DEPTH {
@@ -314,7 +323,9 @@ impl<'src> Machine<'_, 'src> {
                 let args = args.iter().map(|arg| self.eval(arg)).collect::<Result<Vec<_>>>()?;
                 math(*function, &args, e.ty)
             }
-            TypedExprKind::Print(_) => unreachable!("sema keeps `print` out of `comptime fn`"),
+            TypedExprKind::Print(_) | TypedExprKind::PrintTo(..) | TypedExprKind::Function(_) => {
+                unreachable!("sema keeps these out of `comptime fn`")
+            }
             TypedExprKind::Struct(fields) => {
                 let mut values = vec![Value::Nothing; fields.len()];
                 for (field, value) in fields {
@@ -340,6 +351,7 @@ fn zero(ty: Ty) -> Value {
 
 fn wrap(n: i128, ty: Ty) -> i128 {
     match ty.base {
+        Base::U8 => n as u8 as i128,
         Base::I32 => n as i32 as i128,
         Base::I64 => n as i64 as i128,
         _ => n as u64 as i128,
@@ -369,6 +381,7 @@ fn binary(op: BinaryOp, ty: Ty, l: Value, r: Value, span: Span) -> Result<Value>
             Ge => Value::Bool(l >= r),
             _ => unreachable!("sema checked this"),
         },
+        (Value::Str(l), Value::Str(r)) => Value::Bool((l == r) == (op == Eq)),
         (Value::Bool(l), Value::Bool(r)) => Value::Bool(match op {
             Eq => l == r,
             Ne | BitXor => l != r,
@@ -377,7 +390,7 @@ fn binary(op: BinaryOp, ty: Ty, l: Value, r: Value, span: Span) -> Result<Value>
             _ => unreachable!("sema checked this"),
         }),
         (Value::Int(l), Value::Int(r)) => {
-            let shift = r & if ty.base == Base::I32 { 31 } else { 63 };
+            let shift = r & (ty.bits() - 1) as i128;
             let n = match op {
                 Div | Rem if r == 0 => return err(span, "division by zero"),
                 Div | Rem if wrap(l / r, ty) != l / r => return err(span, "the result of this division does not fit"),
@@ -410,6 +423,7 @@ fn cast(value: Value, to: Ty) -> Value {
         Value::Bool(b) => Value::Int(b as i128),
         Value::Float(n) if to.is_float() => Value::Float(round(n, to)),
         Value::Float(n) => Value::Int(match to.base {
+            Base::U8 => n as u8 as i128,
             Base::I32 => n as i32 as i128,
             Base::I64 => n as i64 as i128,
             _ => n as u64 as i128,

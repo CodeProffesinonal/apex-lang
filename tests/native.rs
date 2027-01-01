@@ -1014,6 +1014,314 @@ fn parallel_loops_vectorize_in_their_own_function() {
 }
 
 #[test]
+fn extern_functions_call_the_c_library() {
+    let items = "struct B { v: u8 } struct Pair { a: i32, b: i32 } struct N { n: i32 }
+        extern {
+            fn strlen(text: str) -> usize; fn toupper(c: i32) -> i32; fn ldexp(x: f64, by: i32) -> f64;
+            fn atoi(text: &soa[B]) -> i32; fn memcpy(to: &mut soa[B], from: str, bytes: usize) -> usize;
+            fn memset(to: &mut Pair, byte: i32, bytes: usize) -> usize; fn frexp(x: f64, power: &mut i32) -> f64;
+            fn sqrtf(x: f32) -> f32;
+        }
+        fn upper(ns: &mut soa[N]) { parallel for n in ns { n.n = toupper(n.n); } }";
+    all_true(
+        "extern_c",
+        items,
+        "let mut text = soa[B; 8]; memcpy(&mut text, \"1234x\", 5);
+         let mut pair = Pair { a: 1, b: 2 }; memset(&mut pair, 1, 4);
+         let mut power = 0; let part = frexp(12.0, &mut power);
+         let mut ns = soa[N; 1000]; for n in ns { n.n = 97; } upper(&mut ns);
+         let mut wrong = 0; for n in ns { if n.n != 65 { wrong += 1; } }",
+        &[
+            "strlen(\"four\") == 4 && toupper(98) == 66 && ldexp(0.75, 4) == 12.0 && sqrtf(6.25) == 2.5",
+            "text[0].v == 49 && text[4].v == 120 && text[5].v == 0 && atoi(&text) == 1234",
+            "pair.a == 0x01010101 && pair.b == 2",
+            "part == 0.75 && power == 4",
+            "wrong == 0",
+        ],
+    );
+    // What the linker cannot find.
+    let output =
+        apex("extern_missing", "run", "extern { fn no_such_function(); } fn main() { no_such_function(); }", &[]);
+    assert!(!output.status.success() && stderr(&output).contains("no_such_function"), "{}", stderr(&output));
+    let output = apex("extern_library", "run", "extern \"no_such_library\" { fn f(); } fn main() { f(); }", &[]);
+    assert!(!output.status.success() && stderr(&output).contains("no_such_library"), "{}", stderr(&output));
+}
+
+#[test]
+fn c_calls_apex_functions() {
+    let src = r#"struct N { n: i32 }
+        extern {
+            fn qsort(items: &mut soa[N], count: usize, size: usize, compare: usize);
+            fn atexit(f: usize) -> i32; fn exit(code: i32);
+        }
+        fn up(a: &N, b: &N) -> i32 { return if a.n < b.n { -1 } else if a.n > b.n { 1 } else { 0 }; }
+        fn down(a: &N, b: &N) -> i32 { return up(b, a); }
+        fn sort(ns: &mut soa[N], order: usize) { qsort(ns, ns.len, 4, order); }
+        fn bye() { print("bye"); }
+        fn main() {
+            let mut ns = soa[N; 1000]; let mut bad = 0;
+            for i in 0..1000 { ns[i].n = i as i32 * 7919 % 1000; }
+            sort(&mut ns, up as usize); for i in 0..1000 { if ns[i].n != i as i32 { bad += 1; } }
+            sort(&mut ns, down as usize); for i in 0..1000 { if ns[i].n != 999 - i as i32 { bad += 1; } }
+            atexit(bye as usize); print("bad:", bad); exit(7); print("never");
+        }"#;
+    let output = apex("callbacks", "run", src, &[]);
+    // Nothing that was printed gets lost, no matter how the program ends.
+    assert_eq!(
+        (String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n").as_str(), stderr(&output).as_str()),
+        ("bad: 0\nbye\n", "")
+    );
+    assert_eq!(output.status.code(), Some(7));
+}
+
+#[test]
+fn rows_of_a_matrix() {
+    let src = "struct C { v: f32, n: i32 } struct Size { w: usize, h: usize } comptime let W: usize = 7;
+        fn fill(g: &mut soa[C], s: &Size) { parallel for y in 0..s.h { for x in 0..s.w { g[y * s.w + x].n = (y * 1000 + x) as i32; } } }
+        fn card(g: &mut soa[C], w: usize) { gpu for y in 0..g.len / w { for x in 0..w { let at = y * w + x; g[at].n += (y * 1000 + x) as i32; } } }
+        fn blur(from: &soa[C], to: &mut soa[C], w: usize) {
+            parallel for y in 1..from.len / w - 1 {
+                let row = y * w;
+                for x in 1..w - 1 { to[row + x].v = from[row - w + x].v + from[row + w + x].v + from[row + x - 1].v + from[row + x + 1].v; }
+                to[row].v = to[row + 1].v; to[row + w - 1].v = to[row + w - 2].v;
+            }
+        }
+        fn triangle(g: &mut soa[C], n: i32) { parallel for y in 0..n { for x in y..n { g[(y * n + x) as usize].n = x - y; } } }
+        fn wide(g: &mut soa[C], w: usize) { parallel for y in 0..g.len / w { simd for x in 0..w { g[w * y + x].v = (x + y) as f32; } } }
+        fn main() -> i32 {
+            let s = Size { w: 130, h: 77 }; let mut g = soa[C; s.w * s.h]; let mut bad = 0;
+            fill(&mut g, &s); for i in 0..g.len { if g[i].n != (i / 130 * 1000 + i % 130) as i32 { bad += 1; } }
+            card(&mut g, s.w); for i in 0..g.len { if g[i].n != 2 * (i / 130 * 1000 + i % 130) as i32 { bad += 1; } g[i].v = (i % 11) as f32; }
+            let mut b = soa[C; g.len]; blur(&g, &mut b, s.w);
+            for y in 1..76 {
+                for x in 1..129 { let i = y * 130 + x; if b[i].v != g[i - 130].v + g[i + 130].v + g[i - 1].v + g[i + 1].v { bad += 1; } }
+                if b[y * 130].v != b[y * 130 + 1].v || b[y * 130 + 129].v != b[y * 130 + 128].v { bad += 1; }
+            }
+            let mut t = soa[C; 10000]; triangle(&mut t, 100);
+            for y in 0..100 { for x in 0..100 { if t[y * 100 + x].n != max(x as i32 - y as i32, 0) { bad += 1; } } }
+            let mut c = soa[C; W * 50]; parallel for y in 0..50 { for x in 0..W { c[y * W + x].n = y as i32; } }
+            for i in 0..350 { if c[i].n != (i / 7) as i32 { bad += 1; } }
+            wide(&mut g, s.w); for i in 0..g.len { if g[i].v != (i / 130 + i % 130) as f32 { bad += 1; } }
+            return bad;
+        }";
+    assert_eq!(run("rows", src), 0);
+
+    // Whoever leaves the row of a pass is stopped, before another thread could notice.
+    for (i, (body, message)) in [
+        (
+            "parallel for y in 3..4 { for x in 0..w + 1 { g[y * w + x].v = 1.0; } }",
+            "index 40 is not in the row of this pass, which starts at 30",
+        ),
+        (
+            "gpu for y in 3..4 { for x in 0..w + 1 { g[y * w + x].v = 1.0; } }",
+            "index 40 is not in the row of this pass, which starts at 30",
+        ),
+        (
+            "parallel for y in 3..4 { g[y * w].v += g[y * w - 1].v; }",
+            "index 29 is not in the row of this pass, which starts at 30",
+        ),
+        ("parallel for y in 0..w - 1 { g[y * w + y * 2].v = 1.0; }", "is not in the row of this pass"),
+        ("parallel for y in 9..11 { g[y * w].v = 1.0; }", "index 100 is out of range for length 100"),
+        // Two passes would share a row that starts beyond 2^64.
+        (
+            "parallel for y in 2..3 { g[y * 9223372036854775808 + 5].v = 1.0; }",
+            "index 5 is not in the row of this pass, which starts at 0",
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let src = format!(
+            "struct C {{ v: f32 }} fn f(g: &mut soa[C], w: usize) {{ {body} }} fn main() {{ let mut g = soa[C; 100]; f(&mut g, 10); }}"
+        );
+        let output = apex(&format!("rows_bad_{i}"), "run", &src, &[]);
+        assert!(output.status.code() == Some(101) && stderr(&output).contains(message), "{body}\n{}", stderr(&output));
+    }
+}
+
+#[test]
+fn compound_operators_and_equal_texts() {
+    all_true(
+        "compound",
+        r#"struct P { on: bool, n: i32 } comptime fn name(k: i32) -> str { if k == 1 { return "one"; } return "other"; }
+         comptime fn bits(x: u8) -> u8 { let mut a = x; a |= 0x0F; a &= 0x3C; a ^= 0xFF; a <<= 1; a >>= 3; return a; }
+         comptime let SAME: bool = name(1) == "one" && name(2) != "one"; comptime let BITS: u8 = bits(0xF0);
+         fn equal(a: str, b: str) -> bool { return a == b; }"#,
+        r#"let mut x: u8 = 0; x |= 0xF0; let mut s = -64; s >>= 2; let mut f = true; f &= false; f |= true; f ^= true;
+         let mut ps = soa[P; 400]; simd for p in ps { p.n |= 6; p.n <<= 2; p.on |= p.n == 24; }"#,
+        &[
+            "bits(x) == 16 && BITS == 16 && s == -16 && !f && ps[399].n == 24 && ps[399].on",
+            r#"SAME && equal("abc", "abc") && !equal("abc", "abcd") && !equal("", "a") && equal("", "")"#,
+            r#"name(s) != name(1) && name(s) == "other""#,
+        ],
+    );
+}
+
+#[test]
+fn imports() {
+    let folder = temp("import_folder");
+    std::fs::create_dir_all(&folder).unwrap();
+    // Relative to the file with the `import`. Every file counts once, even if two of them import each other.
+    std::fs::write(folder.join("a.apx"), "\u{feff}import \"b.apx\"; fn a() -> i32 { return b() + 1; }").unwrap();
+    std::fs::write(
+        folder.join("b.apx"),
+        "import \"a.apx\"; import \"../import_folder/b.apx\"; fn b() -> i32 { return 41; }",
+    )
+    .unwrap();
+    let both = "import \"import_folder/a.apx\"; import \"import_folder/b.apx\"; fn main() -> i32 { return a(); }";
+    assert_eq!(run("imports", both), 42);
+
+    // Mistakes are shown where they are, in all files at once, and so are those that only show up later.
+    std::fs::write(folder.join("bad.apx"), "fn fine() { }\nfn bad() -> i32 { return 1.5; }").unwrap();
+    let output =
+        apex("import_bad", "check", "import \"import_folder/bad.apx\";\nfn f() { let x: f32 = 1 as i32; }", &[]);
+    let text = stderr(&output);
+    assert!(text.contains("bad.apx:2:26\n") && text.contains("import_bad.apx:2:23\n"), "{text}");
+    assert!(text.contains("2 | fn bad() -> i32 { return 1.5; }\n"), "{text}");
+    std::fs::write(
+        folder.join("late.apx"),
+        "struct P { x: i32 }\n\nfn at(ps: &soa[P], i: usize) -> i32 { return ps[i].x; }",
+    )
+    .unwrap();
+    let src = "import \"import_folder/late.apx\"; fn main() { let ps = soa[P; 3]; print(at(&ps, 3)); }";
+    let output = apex("import_late", "run", src, &[]);
+    assert_eq!(output.status.code(), Some(101));
+    assert!(stderr(&output).contains("late.apx:3:"), "{}", stderr(&output));
+
+    let output = apex("import_missing", "check", "fn f() { }\nimport \"nowhere.apx\";", &[]);
+    let text = stderr(&output);
+    assert!(text.contains("cannot read `") && text.contains("import_missing.apx:2:8\n"), "{text}");
+}
+
+#[test]
+fn bytes_work_like_other_numbers() {
+    let items = "struct B { v: u8, n: i32 } struct Out { sum: u8, max: u8, wide: i32, half: f32 }
+         comptime fn mix(seed: i32) -> Out {
+             let mut out = Out { sum: seed as u8, max: 0, wide: 0, half: 0.0 };
+             for i in 0..600 {
+                 let x = (i as i32 * 7 - seed) as u8; out.sum += x * 3; out.max = max(out.max, x >> 1); out.wide += x as i32;
+                 out.sum = out.sum ^ (x << 3) | 1; out.half += x as f32 * 0.5; out.wide -= (x / 7 % 5) as i32;
+                 if x > 200 { out.wide += 1; }
+             }
+             return out;
+         }
+         comptime let MIXED = mix(5);
+         fn fill(bs: &mut soa[B]) { for i in 0..bs.len { bs[i].n = i as i32 - 100; } simd for b in bs { b.v = b.n as u8; } }";
+    all_true(
+        "bytes",
+        items,
+        "let mut bs = soa[B; 1000]; fill(&mut bs); let mixed = mix(bs[105].n); let mut big: u8 = 255; big += 1;
+         let mut simd_sum: u8 = 0; simd for b in bs { simd_sum += b.v; }
+         let mut threads: u8 = 0; parallel for b in bs { threads += b.v; }
+         let mut card: u8 = 0; gpu for b in bs { card += b.v; }
+         let mut all = 0; for b in bs { all += b.v as i32; } let far = bs[999].n as f32 * 1000.0;",
+        &[
+            "mixed.sum == MIXED.sum && mixed.max == MIXED.max && mixed.wide == MIXED.wide && mixed.half == MIXED.half",
+            "big == 0 && bs[0].v == 156 && bs[355].v == 255 && bs[356].v == 0",
+            "all as u8 == simd_sum && simd_sum == threads && threads == card",
+            "far as u8 == 255 && (-far) as u8 == 0 && (bs[100].n as f32 / 0.0) as u8 == 0 && 200.9 as u8 == 200",
+            "abs(bs[355].v) == 255 && min(bs[355].v, 7) == 7 && bs[355].v > bs[356].v && bs[355].v as i64 == 255",
+            "(bs[355].v >> 7) == 1 && bs[355].v as usize + 1 == 256",
+        ],
+    );
+    let output = apex("bytes_print", "run", "fn main() { let x: u8 = 200; print(x, x + 100); }", &[]);
+    assert_eq!(printed(&output), "200 44\n");
+}
+
+#[test]
+fn print_to_writes_as_much_as_fits() {
+    let src = "struct B { v: u8 } struct C { code: i32 }
+        fn main() {
+            let mut t = soa[B; 32];
+            print(print_to(&mut t, \"x =\", 1.5, -7, true), t[0].v, t[3].v, t[15].v, t[16].v);
+            let mut small = soa[B; 5];
+            print(print_to(&mut small, \"ab\", 12345), small[0].v, small[2].v, small[4].v, print_to(&mut small, \"longer\"));
+            let mut none = soa[B; small.len - 5];
+            print(print_to(&mut none, 1), print_to(&mut small, 0.1, \"\", 2), small[4].v, \"end\");
+            let mut codes = soa[C; 1000]; let mut wrong = 0;
+            parallel for i in 0..1000 {
+                let mut own = soa[B; 16]; let n = print_to(&mut own, i);
+                for k in 0..n { codes[i].code = codes[i].code * 10 + own[k].v as i32 - 48; }
+            }
+            for i in 0..1000 { if codes[i].code != i as i32 { wrong += 1; } }
+            print(\"wrong:\", wrong);
+        }";
+    let expected = "15 120 32 0 0\n5 97 32 50 5\n0 5 32 end\nwrong: 0\n";
+    assert_eq!(printed(&apex("print_to", "run", src, &[])), expected);
+}
+
+#[test]
+fn soa_lengths_from_run_time() {
+    let items = "struct P { x: i32, y: f64 }
+        fn sum(n: usize) -> i32 {
+            let mut ps = soa[P; n]; let mut others = soa[P; ps.len * 2];
+            for i in 0..n { ps[i].x = i as i32; others[n + i].x = 1; if i == 5000 { return -1; } }
+            let mut t = 0; simd for p in ps { t += p.x; } parallel for p in others { t += p.x; } return t;
+        }
+        fn empty(n: usize) -> usize { let ps = soa[P; n]; for p in &ps { return 99; } parallel for p in &ps { let x = p.x; } return ps.len; }";
+    all_true(
+        "run_time_length",
+        items,
+        // Without freeing, the last loop would need 320 GB.
+        "let mut n: usize = 10; n += 90; let mut ok = true;
+         for i in 0..1000 { let big = soa[P; n * 200000 + i]; ok = ok && big[i].x == 0 && big.len == 20000000 + i; }",
+        &["sum(n) == 5050", "sum(n * 60) == -1", "empty(n - 100) == 0", "ok"],
+    );
+    for (n, message) in
+        [("n", "index 3 is out of range"), ("n - 4", "a `soa` cannot have a length of 18446744073709551615")]
+    {
+        let src = format!(
+            "struct P {{ x: i32 }} fn main() {{ let mut n: usize = 2; n += 1; let ps = soa[P; {n}]; print(ps[n].x); }}"
+        );
+        let output = apex("run_time_length_bad", "run", &src, &[]);
+        assert_eq!(output.status.code(), Some(101));
+        assert!(stderr(&output).contains(message), "{}", stderr(&output));
+    }
+}
+
+#[test]
+fn if_values_only_compute_one_side() {
+    all_true(
+        "if_value",
+        "struct P { x: f32 } struct N { n: i32 } fn count(n: &mut i32) -> i32 { *n += 1; return *n; }
+         comptime fn size(x: i32) -> i32 { return if x < 0 { -1 } else if x == 0 { 0 } else { 1 }; }
+         comptime let SIZES: i32 = size(-5) * 100 + size(0) * 10 + size(7);",
+        "let mut calls = 0; let mut ps = soa[P; 3]; let mut i: usize = 3; i += 1;
+         let x = if i < 3 { ps[i].x } else { -1.0 }; let n = if i == 4 { count(&mut calls) } else { count(&mut calls) * 50 };
+         let s = if i == 4 { P { x: 2.5 } } else { P { x: 0.0 } };
+         simd for p in &mut ps { p.x = if p.x < 1.0 { 7.0 } else { p.x }; }
+         let mut ns = soa[N; 500]; gpu for j in 0..500 { ns[j].n = if j % 2 == 0 { size(j as i32) } else { 5 }; }
+         let mut t = 0; for m in ns { t += m.n; }",
+        &["x == -1.0", "n == 1 && calls == 1", "s.x == 2.5", "ps[2].x == 7.0", "SIZES == -99", "t == 1499"],
+    );
+}
+
+#[test]
+#[cfg(windows)]
+fn gui_example() {
+    for name in ["gui", "playground"] {
+        let path = format!("{}/examples/{name}.apx", env!("CARGO_MANIFEST_DIR"));
+        let output = Command::new(env!("CARGO_BIN_EXE_apex")).args(["check", &path]).output().unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+    }
+    // Without a window or anything to draw on, only the mouse matters.
+    all_true(
+        "widgets",
+        &format!("import \"{}/examples/gui.apx\";", env!("CARGO_MANIFEST_DIR").replace('\\', "/")),
+        "let none: usize = 0;
+         let mut ui = Ui { window: none, screen: none, canvas: none, bitmap: none, width: 300, height: 300,
+             mouse: Point { x: 15, y: 15 }, down: true, pressed: true, held: -1, ticks: 0, seconds: 0.0 };
+         let on = button(&ui, 10, 10, 50, \"on\"); let off = button(&ui, 70, 10, 50, \"off\");
+         let missed = slider(&mut ui, 10, 100, 200, \"missed\", 0.25);
+         ui.mouse = Point { x: 110, y: 130 }; let middle = slider(&mut ui, 10, 100, 200, \"middle\", 0.25);
+         ui.pressed = false; ui.mouse = Point { x: 900, y: 10 };
+         let end = slider(&mut ui, 10, 100, 200, \"end\", middle); let other = slider(&mut ui, 10, 0, 200, \"other\", 0.25);
+         let held = button(&ui, 890, 0, 50, \"held\"); ui.held = -1; let after = slider(&mut ui, 10, 100, 200, \"after\", end);",
+        &["on && !off", "missed == 0.25", "middle == 0.5", "end == 1.0 && other == 0.25", "!held && after == 1.0"],
+    );
+}
+
+#[test]
 fn every_error_is_reported() {
     let output = apex("many", "check", "fn main() { let a: i32 = 1.5; b = 2; }\nfn f() -> f32 { return 1; }", &[]);
     assert_eq!(stderr(&output).matches("error: ").count(), 3, "{}", stderr(&output));
@@ -1025,7 +1333,7 @@ fn every_error_is_reported() {
 fn readme_examples_work() {
     let readme = include_str!("../README.md").replace("\r\n", "\n");
     let examples: Vec<_> = readme.split("```rust\n").skip(1).map(|rest| rest.split("```").next().unwrap()).collect();
-    assert_eq!(examples.len(), 6);
+    assert_eq!(examples.len(), 8);
     for (i, example) in examples.into_iter().enumerate() {
         let name = format!("readme{i}");
         let output = apex(&name, if example.contains("fn main") { "run" } else { "check" }, example, &[]);
@@ -1033,8 +1341,16 @@ fn readme_examples_work() {
         let text = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
         assert_eq!(
             text.trim_end(),
-            ["100000", "1.5", "true true", &format!("{}: ok", temp("readme3.apx").display()), "1 10000", "256 1 5050"]
-                [i]
+            [
+                "100000",
+                "1.5",
+                "true true",
+                &format!("{}: ok", temp("readme3.apx").display()),
+                "2 2",
+                "1 10000",
+                "256 1 5050",
+                "HALF OF 5 IS 2.5"
+            ][i]
         );
     }
 }
