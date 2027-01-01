@@ -611,7 +611,7 @@ struct Facts {
     /// Has a loop, a new `soa` or a `print`.
     not_vectorizable: bool,
     uses_str: bool,
-    /// Has math that `runtime/math.ll` can do.
+    /// Has math or conversions that vector code does in another way.
     uses_math: bool,
     calls: Vec<FunctionId>,
     simd_calls: Vec<(FunctionId, Span)>,
@@ -1285,6 +1285,7 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
                 if !fine {
                     return err(e.span, format!("this operator does not work on {}", self.globals.show(ty)));
                 }
+                self.facts.uses_math |= *op == Rem && ty.is_float();
                 (TypedExprKind::Binary(*op, Box::new(l), Box::new(r)), if compares { Ty::BOOL } else { ty })
             }
             ExprKind::Cast(x, target) => {
@@ -1294,6 +1295,7 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
                     let (from, to) = (self.globals.show(x.ty), self.globals.show(to));
                     return err(e.span, format!("cannot convert {from} to {to}"));
                 }
+                self.facts.uses_math |= x.ty.is_float() && is_slow_cast(x.ty, to);
                 (TypedExprKind::Cast(Box::new(x)), to)
             }
             ExprKind::Call(name, args) if let Some(want) = printer(name.text) => {

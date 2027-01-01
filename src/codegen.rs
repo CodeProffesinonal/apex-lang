@@ -233,7 +233,8 @@ end:
 }
 
 ; Returns once the value at `%address` is no longer `%old`. Loops often follow each other closely and waking a sleeping
-; thread is slow, so this first watches the value for a moment.
+; thread is slow, so this first watches the value for a moment. With a tenth of that time, short loops took 20 times as
+; long on Linux: while the main thread woke some threads, the others fell asleep.
 define internal void @apx.rt.wait(ptr %address, i64 %old) {
 entry:
   br label %watch
@@ -245,7 +246,7 @@ watch:
 pause:
   call void @llvm.x86.sse2.pause()
   %round.next = add i64 %round, 1
-  %again = icmp ult i64 %round.next, 2000
+  %again = icmp ult i64 %round.next, 20000
   br i1 %again, label %watch, label %sleep
 sleep:
   call void @apx.os.sleep(ptr %address, i64 %old)
@@ -417,9 +418,9 @@ pub fn generate(module: &TypedModule, path: &str, src: &str) -> Code {
     out += SYSTEM;
     out += RUNTIME;
     if output.uses_math {
-        // LLVM would drop the unused function before it gets to the loops.
+        // LLVM would drop the unused functions before it gets to the loops.
         out += include_str!("runtime/math.ll");
-        out += "@llvm.compiler.used = appending global [1 x ptr] [ptr @apx.rt.far.v64], section \"llvm.metadata\"\n";
+        out += "@llvm.compiler.used = appending global [2 x ptr] [ptr @apx.rt.far.v64, ptr @apx.rt.far.remainder.v64], section \"llvm.metadata\"\n";
     }
     if output.next_parallel > 0 {
         out += PARALLEL_RUNTIME;
@@ -2166,6 +2167,13 @@ impl<'w, 'm> Writer<'w, 'm> {
             let result = self.value(&format!("call double @apx.rt.fmod(double {l}, double {r})"));
             return self.cast(&result, wide, ty);
         }
+        if ty.is_float() && op == Rem && self.for_simd() && has_fma() {
+            self.output.uses_math = true;
+            let wide = Ty::value(Base::F64);
+            let (l, r) = (self.cast(l, ty, wide), self.cast(r, ty, wide));
+            let result = self.value(&format!("call double @apx.rt.remainder(double {l}, double {r})"));
+            return self.cast(&result, wide, ty);
+        }
         if ty.is_float() {
             let instruction = match op {
                 Add => "fadd",
@@ -2232,8 +2240,11 @@ impl<'w, 'm> Writer<'w, 'm> {
 
     fn cast(&mut self, value: &str, from: Ty, to: Ty) -> String {
         let (a, b) = (self.value_type(from), self.value_type(to));
+        let vector = is_slow_cast(from, to) && self.for_simd() && !self.output.device;
         let instruction = match (from.is_float(), to.is_float()) {
             _ if a == b => return value.into(),
+            (true, false) if vector => return self.float_to_int_in_vectors(value, from, to),
+            (false, true) if vector => return self.usize_to_f32_in_vectors(value),
             (true, true) => if b == "double" { "fpext" } else { "fptrunc" }.to_string(),
             (true, false) => {
                 let kind = if to == Ty::USIZE { "ui" } else { "si" };
@@ -2245,6 +2256,61 @@ impl<'w, 'm> Writer<'w, 'm> {
             (false, false) => if b == "i64" { "sext" } else { "trunc" }.to_string(),
         };
         self.value(&format!("{instruction} {a} {value} to {b}"))
+    }
+
+    /// The same result as `llvm.fptosi.sat` and `llvm.fptoui.sat`, which x86 only has for one number at a time.
+    fn float_to_int_in_vectors(&mut self, x: &str, from: Ty, to: Ty) -> String {
+        let ty = self.value_type(from);
+        if to == Ty::USIZE {
+            let x = self.cast(x, from, Ty::value(Base::F64));
+            let low = self.limit(&x, "double", "ogt", "0.0");
+            // Cuts it into two halves of 32 bits. Added to 2^52, each ends up in the lowest bits of a float.
+            let high = self.value(&format!("fmul double {low}, 0x3DF0000000000000"));
+            let high = self.value(&format!("call double @llvm.floor.f64(double {high})"));
+            let above = self.value(&format!("fmul double {high}, 0x41F0000000000000"));
+            let low = self.value(&format!("fsub double {low}, {above}"));
+            let low = self.value(&format!("call double @llvm.floor.f64(double {low})"));
+            let [high, low] = [high, low].map(|half| {
+                let bits = self.value(&format!("fadd double {half}, 0x4330000000000000"));
+                self.value(&format!("bitcast double {bits} to i64"))
+            });
+            let high = self.value(&format!("shl i64 {high}, 32"));
+            let low = self.value(&format!("and i64 {low}, 4294967295"));
+            let result = self.value(&format!("or i64 {high}, {low}"));
+            let too_large = self.value(&format!("fcmp oge double {x}, 0x43F0000000000000"));
+            return self.value(&format!("select i1 {too_large}, i64 -1, i64 {result}"));
+        }
+        let number = self.value(&format!("fcmp ord {ty} {x}, 0.0"));
+        let x = self.value(&format!("select i1 {number}, {ty} {x}, {ty} 0.0"));
+        let low = self.limit(&x, &ty, "ogt", "-2147483648.0");
+        if from.base == Base::F64 {
+            let inside = self.limit(&low, &ty, "olt", "2147483647.0");
+            return self.value(&format!("fptosi double {inside} to i32"));
+        }
+        // An `f32` cannot hold the upper limit. Beyond it the result is undefined, which `freeze` turns into any number.
+        let result = self.value(&format!("fptosi float {low} to i32"));
+        let result = self.value(&format!("freeze i32 {result}"));
+        let too_large = self.value(&format!("fcmp oge float {x}, 2147483648.0"));
+        self.value(&format!("select i1 {too_large}, i32 2147483647, i32 {result}"))
+    }
+
+    /// `x` if it compares like that to the limit, otherwise the limit. That is a single instruction.
+    fn limit(&mut self, x: &str, ty: &str, compare: &str, limit: &str) -> String {
+        let inside = self.value(&format!("fcmp {compare} {ty} {x}, {limit}"));
+        self.value(&format!("select i1 {inside}, {ty} {x}, {ty} {limit}"))
+    }
+
+    /// Goes through `f64`, which x86 can do for several numbers at once. To round only once, whatever an `f64` has no
+    /// room for is first squeezed into one bit, far below the last one of an `f32`.
+    fn usize_to_f32_in_vectors(&mut self, x: &str) -> String {
+        let fits = self.value(&format!("icmp ult i64 {x}, {}", 1u64 << 53));
+        let rest = self.value(&format!("and i64 {x}, 2047"));
+        let bit = self.value(&format!("add i64 {rest}, 2047"));
+        let squeezed = self.value(&format!("or i64 {x}, {bit}"));
+        let squeezed = self.value(&format!("and i64 {squeezed}, -2048"));
+        let exact = self.value(&format!("select i1 {fits}, i64 {x}, i64 {squeezed}"));
+        let wide = self.value(&format!("uitofp i64 {exact} to double"));
+        self.value(&format!("fptrunc double {wide} to float"))
     }
 }
 

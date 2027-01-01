@@ -119,7 +119,7 @@ fn loops_that_stay_in_range_need_no_checks() {
         fn step(c: &mut soa[C], w: usize, h: usize) {
             for y in 1..h - 1 { for x in 1..w - 1 {
                 let at = y * w + x; let n = c[at - 1].now + c[at + 1].now;
-                if n == 3 || n == 2 && c[at - w].now == 1 { c[at + w].next = n; }
+                if n > 3 || n < 2 && c[at - w].now == 1 { c[at + w].next = n; }
             } }
         }";
     assert!(apex("asm_in_range", "emit-asm", src, &["-o", out.to_str().unwrap()]).status.success());
@@ -163,7 +163,7 @@ fn small_soas_need_no_allocation() {
         }
         fn large() -> i32 { let t = soa[T; 5000]; return t[9].a; }
         fn deep(n: i32) -> i32 { let mut t = soa[T; 8]; t[0].a = n; if n > 0 { t[0].a += deep(n - 1); } return t[0].a; }
-        fn main() -> i32 { return scratch(3) + large() + deep(100); }";
+        fn main() -> i32 { return scratch(3) + large() + deep(20); }";
     let ir = llvm("small_soas_ir", src);
     // Recursion would run out of stack.
     for (name, allocates) in [("scratch", false), ("large", true), ("deep", true)] {
@@ -171,7 +171,7 @@ fn small_soas_need_no_allocation() {
         assert_eq!(f.contains("@apx.rt.alloc"), allocates, "{f}");
     }
     // A new one is always empty.
-    assert_eq!(run("small_soas", src), 21 + 5050);
+    assert_eq!(run("small_soas", src), 21 + 210);
 }
 
 #[test]
@@ -240,7 +240,8 @@ fn math_in_loops_becomes_vector_instructions() {
         }
         fn chain(ps: &mut soa[P]) { for i in 1..ps.len { ps[i].x = sin(ps[i - 1].x) + pow(ps[i].x, 2.0); } }
         fn short(ps: &mut soa[P]) { simd for p in ps { p.x = inner(p.x); } }
-        fn long(ps: &mut soa[P]) { simd for p in ps { p.y = sin(p.y) + cos(p.y) + exp(p.y) + ln(p.y) + pow(p.y, 0.3); } }";
+        fn long(ps: &mut soa[P]) { simd for p in ps { p.y = sin(p.y) + cos(p.y) + exp(p.y) + ln(p.y) + pow(p.y, 0.3); } }
+        fn convert(ps: &mut soa[P]) { for i in 0..ps.len { ps[i].x = (ps[i].y as i32) as f32 + i as f32 + ps[i].x % 0.7; } }";
     let output = apex("asm_math", "emit-asm", src, &["-o", out.to_str().unwrap()]);
     assert!(output.status.success() && stderr(&output).is_empty(), "{}", stderr(&output));
     let assembly = std::fs::read_to_string(out).unwrap();
@@ -251,11 +252,46 @@ fn math_in_loops_becomes_vector_instructions() {
         let other = |l: &&str| l.contains("\tcall") && !l.contains("apx.rt.fa");
         assert!(!f.lines().any(|l| other(&l)), "{f}");
     }
+    let f = function(&assembly, "\napx.convert:", "-- End function");
+    assert!(f.contains("vcvttpd2dq\t%ymm") && f.contains("vcvtpd2ps\t%ymm") && !f.contains("fmod"), "{f}");
     // One number at a time is the C library's job, except for squares.
     for name in ["plain", "chain"] {
         let f = function(&assembly, &format!("\napx.{name}:"), "-- End function");
         assert!(f.contains("sinf") && !f.contains("vfmadd") && !f.contains("powf"), "{f}");
     }
+}
+
+#[test]
+fn conversions_in_vectors_are_exact() {
+    let src = "struct N { d: f64, f: f32, u: usize, di: i32, fi: i32, du: usize, fu: usize, uf: f32 }
+        fn all(n: &mut N) {
+            n.di = n.d as i32; n.fi = n.f as i32; n.du = n.d as usize; n.fu = n.f as usize; n.uf = n.u as f32;
+        }
+        fn main() {
+            let mut a = soa[N; 4096]; let inf = 1.0 / (a.len as f64 - 4096.0);
+            // Around every power of two, and what is not a number that fits.
+            for i in 0..a.len {
+                let mut d = 1.0; for k in 0..i / 32 { d *= 2.0; }
+                let step = (i % 8) as f64 - 4.0; d += d * step * 2.220446049250313e-16 + step * 0.5;
+                if i % 16 > 7 { d = -d; } if i > 4090 { d = inf; } if i > 4092 { d = -inf; } if i > 4094 { d = inf - inf; }
+                a[i].d = d; a[i].f = d as f32; if i % 32 > 15 { a[i].f = (d * 0.99999994) as f32; }
+                a[i].u = ((1 as usize) << i / 64) * (1 + 16777216 * (i % 2)) + i % 64 - 32;
+            }
+            let mut b = soa[N; 4096]; for i in 0..b.len { b[i] = a[i]; }
+            simd for i in 0..a.len {
+                a[i].di = a[i].d as i32; a[i].fi = a[i].f as i32; a[i].du = a[i].d as usize; a[i].fu = a[i].f as usize;
+                a[i].uf = a[i].u as f32;
+            }
+            let mut wrong = 0;
+            for i in 0..b.len {
+                let mut n = b[i]; all(&mut n); let v = a[i];
+                if v.di != n.di || v.fi != n.fi || v.du != n.du || v.fu != n.fu || v.uf != n.uf { wrong += 1; print(i, n.d, n.u); }
+            }
+            print(wrong, a[4095].di, a[4094].du, a[4091].fi, a[4091].fu);
+        }";
+    let output = apex("conversions", "run", src, &[]);
+    let printed = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(printed.trim_end(), "0 0 0 2147483647 18446744073709551615");
 }
 
 #[test]

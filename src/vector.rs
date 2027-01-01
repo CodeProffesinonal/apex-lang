@@ -1,5 +1,6 @@
 //! Finds the ordinary loops that LLVM can turn into vector code. There, `sin`, `exp` and so on are worth calculating with
-//! `runtime/math.ll`, for several passes at once. One at a time, the C library is faster.
+//! `runtime/math.ll`, for several passes at once. One at a time, the C library is faster. The same goes for converting
+//! floats to integers, where one at a time x86 has its own instructions.
 //!
 //! This is only a guess, and LLVM makes its own checks. A wrong guess costs speed, but the results are right either way.
 
@@ -10,7 +11,7 @@ use crate::ir::*;
 pub struct Callees {
     /// Safe to call from vector code, once inlined.
     pub vectorizable: Vec<bool>,
-    /// Uses a function from `runtime/math.ll`, directly or through others.
+    /// Has math or conversions that vector code does in another way, directly or through others.
     pub uses_math: Vec<bool>,
 }
 
@@ -111,13 +112,20 @@ impl<'a> Passes<'a> {
                 }
                 true
             }
-            TypedExprKind::Unary(_, x) | TypedExprKind::Cast(x) | TypedExprKind::FieldOf(x, _) => self.expr(x),
-            // Has to stop at a zero, or is a call for floats.
+            TypedExprKind::Cast(x) => {
+                // From `usize` gains too little: short loops are faster with the plain instruction.
+                self.math |= x.ty.is_float() && is_slow_cast(x.ty, e.ty);
+                self.expr(x)
+            }
+            TypedExprKind::Unary(_, x) | TypedExprKind::FieldOf(x, _) => self.expr(x),
+            // Has to stop at a zero.
             TypedExprKind::Binary(BinaryOp::Div | BinaryOp::Rem, l, r) if e.ty.is_int() => {
                 matches!(r.kind, TypedExprKind::Int(_)) && self.expr(l)
             }
-            TypedExprKind::Binary(BinaryOp::Rem, ..) => false,
-            TypedExprKind::Binary(_, l, r) => self.expr(l) && self.expr(r),
+            TypedExprKind::Binary(op, l, r) => {
+                self.math |= *op == BinaryOp::Rem;
+                self.expr(l) && self.expr(r)
+            }
             TypedExprKind::Math(function, args) => {
                 self.math |= function.is_slow(args);
                 args.iter().all(|arg| self.expr(arg))
@@ -240,6 +248,8 @@ mod tests {
             "let mut e = p[i]; e.x = sin(e.x); p[i] = e;",
             "s += sin(q[i].x); if q[i].x > 1.0 { c += 1; }",
             "if q[i].x > 1.0 { continue; } p[i].y = sin(q[i].x); c -= q[i].n;",
+            "p[i].n = q[i].x as i32;",
+            "p[i].y = q[i].x % 0.5;",
         ] {
             assert_eq!(marked(&format!("for i in 1..n {{ {body} }}")), (true, false), "{body}");
         }
@@ -269,11 +279,13 @@ mod tests {
             "p[i].y = sin(q[i].x); print(i);",
             "p[i].y = sin(q[i].x); if i == 7 { break; }",
             "p[i].y = sin(q[i].x); if i == 7 { return; }",
-            "p[i].y = sin(q[i].x) % 0.5;",
             "p[i].y = sin(q[i].x); while p[i].y > 1.0 { p[i].y -= 1.0; }",
             "p[i].y = slow(q[i].x);",
             // Gains nothing.
             "p[i].y = sqrt(q[i].x) + half(q[i].y) + pow(q[i].x, 2.0) + pow(q[i].y, -1.0);",
+            "p[i].x = q[i].n as f32; p[i].d = i as f64 + q[i].x as f64; p[i].n = i as i32;",
+            "p[i].y = i as f32;",
+            "p[q[i].x as usize].n += 1;",
         ] {
             assert_eq!(marked(&format!("for i in 1..n {{ {body} }}")), (false, false), "{body}");
         }

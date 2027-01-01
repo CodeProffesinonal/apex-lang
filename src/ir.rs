@@ -218,6 +218,11 @@ impl TypedStmt {
     }
 }
 
+/// Whether x86 before AVX-512 can only do this conversion for one number at a time. Vector code needs another way.
+pub fn is_slow_cast(from: Ty, to: Ty) -> bool {
+    from.is_float() && (to == Ty::USIZE || to.base == Base::I32) || from == Ty::USIZE && to.base == Base::F32
+}
+
 impl TypedExpr {
     fn calls(&self, marked: &[bool]) -> bool {
         let expr = |e: &TypedExpr| e.calls(marked);

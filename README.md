@@ -188,7 +188,10 @@ Floats are rounded after every operation. For a fused multiply-add, which is fas
 that they can become vector code. That rules out loops with another loop, `break`, `return` or `print` inside, and those
 where a pass needs what an earlier one has written. Everything else on the CPU calls the C library for each number.
 
-Results can differ from the C library's in the last digit. Nanoseconds for each number, on one core of the PC in the
+The same loops also handle several numbers at once for `%` on floats and for converting `f32` and `f64` to `i32` or
+`usize`. The results are the same as everywhere else.
+
+`sin` and the others can differ from the C library in the last digit. Nanoseconds for each number, on one core of the PC in the
 benchmark, with Windows (Linux has a faster C library, so the gain is smaller there):
 
 | | `sin` | `cos` | `exp` | `ln` | `pow` |
@@ -258,6 +261,8 @@ fn forces(bodies: &soa[Body], out: &mut soa[Body]) {
   cores. With another loop inside, and 256 passes or more, there are 256 pieces, because passes then often differ in
   length.
 - Starting a loop takes about 2 microseconds, so very short loops are faster without `parallel`.
+- After a loop, the other cores stay busy for about 0.7 milliseconds, waiting for the next one. Waking them from sleep
+  would take far longer than a short loop.
 - On a CPU with fast and slow cores, the slow ones join once a loop has run for about 50 microseconds. In short
   loops they only get in the way: with one parallel loop for each step, the benchmark above was slower with them than on
   a single fast core.

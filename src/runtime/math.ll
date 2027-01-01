@@ -640,3 +640,61 @@ end:
   %result = call double @llvm.copysign.f64(double %size, double %x)
   ret double %result
 }
+
+; The remainder of a division. Up to 2^51 times `y`, this is several times faster than the C library.
+;
+; The quotient may have been rounded up to the next whole number. `fma` makes no such error, so its result is then just
+; below zero, and one more `y` makes it right.
+define internal double @apx.rt.remainder(double %x, double %y) alwaysinline {
+entry:
+  %a = call double @llvm.fabs.f64(double %x)
+  %b = call double @llvm.fabs.f64(double %y)
+  %quotient = fdiv double %a, %b
+  %times = call double @llvm.floor.f64(double %quotient)
+  %minus = fneg double %times
+  %rest = call double @llvm.fma.f64(double %minus, double %b, double %a)
+  %more = fadd double %rest, %b
+  %below = fcmp olt double %rest, 0.0
+  %right = select i1 %below, double %more, double %rest
+  ; Also covers an infinite `y`.
+  %less = fcmp olt double %a, %b
+  %size = select i1 %less, double %a, double %right
+  %signed = call double @llvm.copysign.f64(double %size, double %x)
+  %near = fcmp olt double %quotient, 0x4320000000000000
+  br i1 %near, label %end, label %far, !prof !{!"branch_weights", i32 1000000, i32 1}
+far:
+  ; As in `apx.rt.unless.far`.
+  %far.value = call double @apx.rt.far.remainder(double %x, double %y) "vector-function-abi-variant"="_ZGV_LLVM_M64vv_apx.rt.far.remainder(apx.rt.far.remainder.v64)"
+  br label %end
+end:
+  %result = phi double [ %signed, %entry ], [ %far.value, %far ]
+  ret double %result
+}
+
+define internal double @apx.rt.far.remainder(double %x, double %y) noinline memory(none) nounwind willreturn {
+  %result = frem double %x, %y
+  ret double %result
+}
+
+define internal <64 x double> @apx.rt.far.remainder.v64(<64 x double> %x, <64 x double> %y, <64 x i1> %mask) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %end ]
+  %results = phi <64 x double> [ zeroinitializer, %entry ], [ %results.next, %end ]
+  %on = extractelement <64 x i1> %mask, i64 %i
+  br i1 %on, label %far, label %end
+far:
+  %x.one = extractelement <64 x double> %x, i64 %i
+  %y.one = extractelement <64 x double> %y, i64 %i
+  %value = call double @apx.rt.far.remainder(double %x.one, double %y.one)
+  br label %end
+end:
+  %result = phi double [ 0.0, %loop ], [ %value, %far ]
+  %results.next = insertelement <64 x double> %results, double %result, i64 %i
+  %next = add i64 %i, 1
+  %more = icmp ult i64 %next, 64
+  br i1 %more, label %loop, label %done
+done:
+  ret <64 x double> %results.next
+}
