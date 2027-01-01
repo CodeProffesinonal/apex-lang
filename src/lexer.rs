@@ -3,10 +3,10 @@ use crate::diagnostics::{Diagnostic, Span};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[rustfmt::skip]
 pub enum TokenKind {
-    Ident, Int, Float, String,
+    Ident, Int, Float, String, Byte,
     // Keywords
     Fn, Struct, Soa, Let, Mut, If, Else, While, For, In, Simd, Parallel, Gpu, Break, Continue, Comptime, Return, As, True, False,
-    Extern, Import,
+    Extern, Import, Enum, Match,
     // Primitive types
     U8, I32, I64, Usize, F32, F64, Bool, Str,
     // Operators
@@ -16,7 +16,7 @@ pub enum TokenKind {
     AndAnd, OrOr, Not, Amp, Pipe, Caret, Shl, Shr,
     // Punctuation
     LParen, RParen, LBrace, RBrace, LBracket, RBracket,
-    Comma, Semi, Colon, Dot, DotDot, Arrow,
+    Comma, Semi, Colon, Dot, DotDot, DotDotEq, Arrow, FatArrow,
     Eof,
 }
 
@@ -48,6 +48,7 @@ pub fn lex_from(src: &str, mut start: usize) -> Result<Vec<Token<'_>>, Vec<Diagn
             }
             '0'..='9' => number(rest),
             '"' => (string(rest, start, &mut errors), Ok(TokenKind::String)),
+            '\'' => byte(rest),
             _ => match punctuation(rest) {
                 Some((len, kind)) => (len, Ok(kind)),
                 None => (first.len_utf8(), Err(format!("unexpected character `{}`", first.escape_debug()))),
@@ -110,6 +111,8 @@ fn word_kind(word: &str) -> TokenKind {
         "false" => False,
         "extern" => Extern,
         "import" => Import,
+        "enum" => Enum,
+        "match" => Match,
         "u8" => U8,
         "i32" => I32,
         "i64" => I64,
@@ -160,6 +163,24 @@ fn number(s: &str) -> (usize, Result<TokenKind, String>) {
     }
 }
 
+/// `s` starts with a `'`. Accepts a single ASCII character or an escape sequence between two of them.
+fn byte(s: &str) -> (usize, Result<TokenKind, String>) {
+    let line = s.lines().next().unwrap_or(s);
+    let mut chars = line.char_indices().skip(1);
+    let (fits, end) = match (chars.next(), chars.next()) {
+        (Some((_, '\\')), Some((_, c))) => (escape(c).is_some(), chars.next()),
+        (Some((_, c)), end) => (c.is_ascii() && c != '\'', end),
+        _ => (false, None),
+    };
+    match end {
+        Some((end, '\'')) if fits => (end + 1, Ok(TokenKind::Byte)),
+        _ => {
+            let len = line[1..].find('\'').map_or(line.len(), |at| at + 2);
+            (len, Err("`'` needs one ASCII character and another `'`, as in `'a'`; use `\"` for text".into()))
+        }
+    }
+}
+
 /// Length of the string literal at the start of `s`, which begins at `start` in the file. A string ends on the line it
 /// starts on, so a forgotten quote does not swallow the rest of the file.
 fn string(s: &str, start: usize, errors: &mut Vec<Diagnostic>) -> usize {
@@ -178,7 +199,7 @@ fn string(s: &str, start: usize, errors: &mut Vec<Diagnostic>) -> usize {
                     && escape(c).is_none()
                 {
                     let end = at + c.len_utf8();
-                    let known = r#"`\n`, `\t`, `\r`, `\\` and `\"`"#;
+                    let known = r#"`\n`, `\t`, `\r`, `\\`, `\'` and `\"`"#;
                     error(i, end, format!("unknown escape sequence `{}`; there are only {known}", &line[i..end]));
                 }
             }
@@ -195,7 +216,7 @@ pub fn escape(c: char) -> Option<char> {
         'n' => '\n',
         't' => '\t',
         'r' => '\r',
-        '\\' | '"' => c,
+        '\\' | '"' | '\'' => c,
         _ => return None,
     })
 }
@@ -207,6 +228,8 @@ fn punctuation(s: &str) -> Option<(usize, TokenKind)> {
         [b'<', b'<', b'=', ..] => (3, ShlEq),
         [b'>', b'>', b'=', ..] => (3, ShrEq),
         [b'-', b'>', ..] => (2, Arrow),
+        [b'.', b'.', b'=', ..] => (3, DotDotEq),
+        [b'=', b'>', ..] => (2, FatArrow),
         [b'.', b'.', ..] => (2, DotDot),
         [b'=', b'=', ..] => (2, EqEq),
         [b'!', b'=', ..] => (2, NotEq),
@@ -355,9 +378,21 @@ mod tests {
         }
         // Every unknown escape, and only that.
         let found = errors("\"a\\qb\\é\\0\\n\" + \"\\'\" @");
-        assert_eq!(found.iter().map(|(at, _)| *at).collect::<Vec<_>>(), [r"\q", r"\é", r"\0", r"\'", "@"]);
+        assert_eq!(found.iter().map(|(at, _)| *at).collect::<Vec<_>>(), [r"\q", r"\é", r"\0", "@"]);
         assert!(found[0].1.starts_with(r"unknown escape sequence `\q`; there are only `\n`"), "{}", found[0].1);
         assert_eq!(errors("\"a\0b\""), [("\0", "a string cannot contain a zero byte".into())]);
         assert_eq!(errors("\"\\q").len(), 2);
+    }
+
+    #[test]
+    fn bytes() {
+        assert_eq!(kinds(r#"'a' '\n' '\'' '\\' '\"' '"' ' '"#), [Byte; 7]);
+        for (src, at) in
+            [("'é'", "'é'"), ("'ab' + 1", "'ab'"), ("''", "''"), (r"'\q'", r"'\q'"), ("'a", "'a"), ("'", "'")]
+        {
+            let (found, message) = &errors(src)[0];
+            assert!(*found == at && message.starts_with("`'` needs one ASCII character"), "{src}: {found} {message}");
+        }
+        assert_eq!(kinds("0..=9 => a | b"), [Int, DotDotEq, Int, FatArrow, Ident, Pipe, Ident]);
     }
 }

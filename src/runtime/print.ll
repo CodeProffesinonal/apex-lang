@@ -160,9 +160,34 @@ define internal void @apx.print.done(ptr %end, i16 %after) {
   ret void
 }
 
+; A `str`, whose lines end like those of the system.
 define internal void @apx.print.text(ptr %text, i16 %after) {
 entry:
   %bytes = call i64 @strlen(ptr %text)
+  br label %next
+next:
+  %from = phi ptr [ %text, %entry ], [ %behind, %line ]
+  %left = phi i64 [ %bytes, %entry ], [ %rest, %line ]
+  %end.at = call ptr @apx.os.line_end(ptr %from, i64 %left)
+  %none = icmp eq ptr %end.at, null
+  br i1 %none, label %last, label %line
+line:
+  %start = ptrtoint ptr %from to i64
+  %end = ptrtoint ptr %end.at to i64
+  %size = sub i64 %end, %start
+  ; The bytes 13 and 10.
+  call void @apx.print.piece(ptr %from, i64 %size, i16 2573)
+  %behind = getelementptr inbounds i8, ptr %end.at, i64 1
+  %taken = add i64 %size, 1
+  %rest = sub i64 %left, %taken
+  br label %next
+last:
+  call void @apx.print.piece(ptr %from, i64 %left, i16 %after)
+  ret void
+}
+
+define internal void @apx.print.piece(ptr %text, i64 %bytes, i16 %after) {
+entry:
   %used = load i64, ptr @apx.print.used
   %sum = add i64 %used, %bytes
   %fits = icmp ule i64 %sum, 65536

@@ -14,8 +14,15 @@ declare ptr @fopen(ptr, ptr)
 declare i32 @fscanf(ptr, ptr, ...)
 declare i32 @fgetc(ptr)
 declare i32 @fclose(ptr)
+declare i64 @fread(ptr, i64, i64, ptr)
+declare i32 @ferror(ptr)
 declare ptr @dlopen(ptr, i32)
 declare ptr @dlsym(ptr, ptr)
+declare i32 @fseek(ptr, i64, i32)
+declare i64 @ftell(ptr)
+declare void @flockfile(ptr)
+declare void @funlockfile(ptr)
+declare i32 @getc_unlocked(ptr)
 
 ; Writes a message with two numbers to stderr.
 define internal void @apx.os.complain(ptr %message, i64 %a, i64 %b) {
@@ -29,6 +36,70 @@ define internal void @apx.os.complain(ptr %message, i64 %a, i64 %b) {
 define internal void @apx.os.write(ptr %text, i64 %bytes) {
   %stdout = load ptr, ptr @stdout
   %written = call i64 @fwrite(ptr %text, i64 1, i64 %bytes, ptr %stdout)
+  ret void
+}
+
+; Lines already end in the right way.
+define internal ptr @apx.os.line_end(ptr %text, i64 %bytes) {
+  ret ptr null
+}
+
+@apx.os.read_mode = private constant [3 x i8] c"rb\00"
+@apx.os.write_mode = private constant [3 x i8] c"wb\00"
+
+; Opens a file, or returns null.
+define internal ptr @apx.os.open(ptr %path, i1 %write) {
+  %mode = select i1 %write, ptr @apx.os.write_mode, ptr @apx.os.read_mode
+  %file = call ptr @fopen(ptr %path, ptr %mode)
+  ret ptr %file
+}
+
+; The size of a file that has just been opened. Negative if it has none.
+define internal i64 @apx.os.size(ptr %file) {
+  %error = call i32 @fseek(ptr %file, i64 0, i32 2)
+  %size = call i64 @ftell(ptr %file)
+  %start = call i32 @fseek(ptr %file, i64 0, i32 0)
+  ; For a folder, Linux says 2^63 - 1. Without a limit, a wrong size could ask for more memory than there is.
+  %fits = icmp ult i64 %size, 281474976710656
+  %known = select i1 %fits, i64 %size, i64 -1
+  ret i64 %known
+}
+
+@stdin = external global ptr
+
+define internal ptr @apx.os.stdin() {
+  %stdin = load ptr, ptr @stdin
+  ret ptr %stdin
+}
+
+; Keeps other threads from reading until `release`, so that `next_byte` does not have to.
+define internal void @apx.os.hold(ptr %file) {
+  call void @flockfile(ptr %file)
+  ret void
+}
+
+define internal void @apx.os.release(ptr %file) {
+  call void @funlockfile(ptr %file)
+  ret void
+}
+
+define internal i32 @apx.os.next_byte(ptr %file) {
+  %c = call i32 @getc_unlocked(ptr %file)
+  ret i32 %c
+}
+
+; The arguments of the program, without its own name.
+@apx.os.arg_count = internal global i64 0
+@apx.os.arg_list = internal global ptr null
+
+; Keeps the arguments.
+define internal void @apx.os.args(i32 %count, ptr %args) {
+  %all = sext i32 %count to i64
+  %others = add i64 %all, -1
+  %number = call i64 @llvm.smax.i64(i64 %others, i64 0)
+  store i64 %number, ptr @apx.os.arg_count
+  %first = getelementptr inbounds ptr, ptr %args, i64 1
+  store ptr %first, ptr @apx.os.arg_list
   ret void
 }
 

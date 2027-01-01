@@ -279,10 +279,11 @@ impl<'src> Machine<'_, 'src> {
                 Value::Int(self.len(&address) as i128)
             }
             TypedExprKind::Soa(from) => {
-                let Base::Soa { element, len } = e.ty.base else { unreachable!("sema checked this") };
+                let Base::Soa { element, len, .. } = e.ty.base else { unreachable!("sema checked this") };
                 let len = match from {
                     Some(from) => self.int(from)? as u64,
-                    None => len.expect("the length is in one of the two"),
+                    // Without a length, it starts empty.
+                    None => len.unwrap_or(0),
                 };
                 let zeros: Vec<Value> = self.source.fields(element).iter().map(|f| zero(f.ty)).collect();
                 // One value takes about as much memory as 16 steps take time.
@@ -301,6 +302,10 @@ impl<'src> Machine<'_, 'src> {
                 let left = self.is_true(l)?;
                 Value::Bool(if left == (*op == BinaryOp::Or) { left } else { self.is_true(r)? })
             }
+            TypedExprKind::Binary(op, l, r) if matches!(l.ty.base, Base::Soa { .. }) => {
+                let same = self.columns(l)? == self.columns(r)?;
+                Value::Bool(same == (*op == BinaryOp::Eq))
+            }
             TypedExprKind::Binary(op, l, r) => {
                 let (left, right) = (self.eval(l)?, self.eval(r)?);
                 binary(*op, l.ty, left, right, e.span)?
@@ -310,6 +315,12 @@ impl<'src> Machine<'_, 'src> {
                 let chosen = if self.is_true(cond)? { then } else { otherwise };
                 self.eval(chosen)?
             }
+            TypedExprKind::With(local, parts) => {
+                let value = self.eval(&parts[0])?;
+                self.set_local(*local, value);
+                self.eval(&parts[1])?
+            }
+            TypedExprKind::Builtin(builtin, args) => self.builtin(*builtin, args, e)?,
             TypedExprKind::Cast(x) => cast(self.eval(x)?, e.ty),
             TypedExprKind::Call(id, args) => {
                 if self.frames.len() >= MAX_DEPTH {
@@ -338,6 +349,72 @@ impl<'src> Machine<'_, 'src> {
                 fields.swap_remove(*field)
             }
         })
+    }
+
+    fn builtin(&mut self, builtin: Builtin, args: &[TypedExpr], e: &TypedExpr) -> Result<Value> {
+        if let Builtin::Length | Builtin::Byte | Builtin::Bytes = builtin {
+            let Value::Str(text) = self.eval(&args[0])? else { unreachable!("sema checked this") };
+            return match builtin {
+                Builtin::Length => Ok(Value::Int(text.len() as i128)),
+                Builtin::Byte => {
+                    let (at, len) = (self.int(&args[1])?, text.len());
+                    match text.as_bytes().get(at as usize) {
+                        Some(&byte) => Ok(Value::Int(byte as i128)),
+                        None => err(args[1].span, format!("index {at} is out of range for length {len}")),
+                    }
+                }
+                _ => err(e.span, "a `str` cannot be borrowed as a `soa[u8]` at compile time"),
+            };
+        }
+        // Everything that the new elements need comes first, as in the compiled program.
+        let new = match builtin {
+            Builtin::Push => match self.eval(&args[1])? {
+                Value::Struct(fields) => fields.into_iter().map(|field| vec![field]).collect(),
+                value => vec![vec![value]],
+            },
+            Builtin::Append => self.columns(&args[1])?,
+            _ => Vec::new(),
+        };
+        let count = if builtin == Builtin::Resize { self.int(&args[1])? as u64 } else { 0 };
+        let (Value::Borrow(list), Base::Soa { element, .. }) = (self.eval(&args[0])?, args[0].ty.base) else {
+            unreachable!("sema checked this")
+        };
+        let zeros: Vec<Value> = self.source.fields(element).iter().map(|f| zero(f.ty)).collect();
+        let more = count.saturating_add(new.first().map_or(0, Vec::len) as u64);
+        self.spend(more.saturating_mul(16 * zeros.len().max(1) as u64), e.span)?;
+        let Value::Soa { len, columns } = self.slot(&list) else { unreachable!("sema checked this") };
+        match builtin {
+            Builtin::Push | Builtin::Append => {
+                *len += new.first().map_or(0, Vec::len);
+                columns.iter_mut().zip(new).for_each(|(column, new)| column.extend(new));
+            }
+            Builtin::Resize => {
+                *len = count as usize;
+                columns.iter_mut().zip(zeros).for_each(|(column, zero)| column.resize(*len, zero));
+            }
+            Builtin::Pop if *len == 0 => return err(e.span, "there is nothing left to `pop`"),
+            Builtin::Pop => {
+                *len -= 1;
+                let mut last: Vec<_> = columns.iter_mut().filter_map(Vec::pop).collect();
+                let whole = matches!(e.ty.base, Base::Struct(_));
+                return Ok(if whole { Value::Struct(last) } else { last.remove(0) });
+            }
+            _ => unreachable!("sema keeps these out of `comptime fn`"),
+        }
+        Ok(Value::Nothing)
+    }
+
+    /// A copy of all columns of a borrowed `soa`, or the bytes of a text.
+    fn columns(&mut self, e: &TypedExpr) -> Result<Vec<Vec<Value>>> {
+        if let TypedExprKind::Builtin(Builtin::Bytes, args) = &e.kind {
+            let Value::Str(text) = self.eval(&args[0])? else { unreachable!("sema checked this") };
+            return Ok(vec![text.bytes().map(|byte| Value::Int(byte as i128)).collect()]);
+        }
+        let Value::Borrow(soa) = self.eval(e)? else { unreachable!("sema checked this") };
+        let Value::Soa { columns, .. } = self.slot(&soa) else { unreachable!("sema checked this") };
+        let columns = columns.clone();
+        self.spend(columns.iter().map(Vec::len).sum::<usize>() as u64, e.span)?;
+        Ok(columns)
     }
 }
 

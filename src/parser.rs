@@ -19,7 +19,7 @@ pub fn parse_into<'src>(
     tokens: &[Token<'src>],
 ) -> std::result::Result<(), Vec<Diagnostic>> {
     let mut parser =
-        Parser { tokens, pos: 0, struct_literals: true, value_block: false, braces: 0, errors: Vec::new() };
+        Parser { tokens, pos: 0, struct_literals: true, value_block: false, arm: false, braces: 0, errors: Vec::new() };
     while parser.peek().kind != TokenKind::Eof {
         let start = parser.pos;
         parser.braces = 0;
@@ -41,6 +41,8 @@ struct Parser<'tok, 'src> {
     struct_literals: bool,
     /// Directly inside a `comptime` block, which ends with a value.
     value_block: bool,
+    /// In a statement behind a `=>`, which needs no `;`.
+    arm: bool,
     /// How many `{` are open.
     braces: usize,
     errors: Vec<Diagnostic>,
@@ -76,9 +78,14 @@ impl<'src> Parser<'_, 'src> {
         if self.peek().kind == kind { Ok(self.advance()) } else { self.unexpected(expected) }
     }
 
+    /// In a `match`, `,` or `}` ends a statement too.
+    fn at_arm_end(&self) -> bool {
+        self.arm && matches!(self.peek().kind, TokenKind::Comma | TokenKind::RBrace)
+    }
+
     /// Points just after the previous token, since the next one is often on another line.
     fn semicolon(&mut self) -> Result<()> {
-        if self.eat(TokenKind::Semi) {
+        if self.at_arm_end() || self.eat(TokenKind::Semi) {
             return Ok(());
         }
         let end = self.prev_end();
@@ -124,7 +131,7 @@ impl<'src> Parser<'_, 'src> {
 
     fn at_item(&self) -> bool {
         match self.peek().kind {
-            TokenKind::Fn | TokenKind::Struct | TokenKind::Extern | TokenKind::Import => true,
+            TokenKind::Fn | TokenKind::Struct | TokenKind::Enum | TokenKind::Extern | TokenKind::Import => true,
             // `Eof` is always last, so there is a token after `comptime`.
             TokenKind::Comptime => matches!(self.tokens[self.pos + 1].kind, TokenKind::Fn | TokenKind::Let),
             _ => false,
@@ -134,6 +141,13 @@ impl<'src> Parser<'_, 'src> {
     fn item(&mut self, program: &mut Program<'src>) -> Result<()> {
         match self.peek().kind {
             TokenKind::Struct => program.structs.push(self.structure()?),
+            TokenKind::Enum => {
+                self.advance();
+                let name = self.name()?;
+                self.expect(TokenKind::LBrace, "`{`")?;
+                let variants = self.list(TokenKind::RBrace, "`,` or `}`", Self::name)?;
+                program.enums.push(Enum { name, variants });
+            }
             TokenKind::Comptime if self.tokens[self.pos + 1].kind == TokenKind::Let => {
                 program.constants.push(self.constant()?);
             }
@@ -145,7 +159,7 @@ impl<'src> Parser<'_, 'src> {
                 self.expect(TokenKind::String, "the name of a file, as in `import \"file.apx\";`")?;
                 self.semicolon()?;
             }
-            _ => return self.unexpected("`fn`, `struct`, `extern`, `import`, `comptime fn` or `comptime let`"),
+            _ => return self.unexpected("`fn`, `struct`, `enum`, `extern`, `import`, `comptime fn` or `comptime let`"),
         }
         Ok(())
     }
@@ -234,9 +248,11 @@ impl<'src> Parser<'_, 'src> {
                 self.advance();
                 self.expect(TokenKind::LBracket, "`[`")?;
                 let element = Box::new(self.ty()?);
-                let len = if self.eat(TokenKind::Semi) { Some(Box::new(self.expr()?)) } else { None };
-                self.expect(TokenKind::RBracket, if len.is_some() { "`]`" } else { "`;` or `]`" })?;
-                return Ok(Type { kind: TypeKind::Soa { element, len }, span: self.span_from(token.span.start) });
+                let (sized, grows) = (self.eat(TokenKind::Semi), self.eat(TokenKind::DotDot));
+                let len = if sized && !grows { Some(Box::new(self.expr()?)) } else { None };
+                self.expect(TokenKind::RBracket, if sized { "`]`" } else { "`;` or `]`" })?;
+                let kind = TypeKind::Soa { element, len, grows };
+                return Ok(Type { kind, span: self.span_from(token.span.start) });
             }
             TokenKind::Amp => {
                 self.advance();
@@ -258,9 +274,10 @@ impl<'src> Parser<'_, 'src> {
     }
 
     fn block_with(&mut self, value: bool) -> Result<Block<'src>> {
-        let outer = std::mem::replace(&mut self.value_block, value);
+        let outer = (self.value_block, self.arm);
+        (self.value_block, self.arm) = (value, false);
         let block = self.stmts();
-        self.value_block = outer;
+        (self.value_block, self.arm) = outer;
         block
     }
 
@@ -287,8 +304,10 @@ impl<'src> Parser<'_, 'src> {
     fn skip_stmt(&mut self, braces: usize) {
         use TokenKind::*;
         while !self.at_item() && self.peek().kind != Eof {
-            let starts =
-                matches!(self.peek().kind, Let | Return | If | While | For | Simd | Parallel | Gpu | Break | Continue);
+            let starts = matches!(
+                self.peek().kind,
+                Let | Return | If | Match | While | For | Simd | Parallel | Gpu | Break | Continue
+            );
             if self.braces <= braces && (starts || self.peek().kind == RBrace) {
                 return;
             }
@@ -310,11 +329,16 @@ impl<'src> Parser<'_, 'src> {
             TokenKind::Let => self.let_stmt()?,
             TokenKind::Return => {
                 self.advance();
-                let value = if self.peek().kind == TokenKind::Semi { None } else { Some(self.expr()?) };
+                let ends = self.peek().kind == TokenKind::Semi || self.at_arm_end();
+                let value = if ends { None } else { Some(self.expr()?) };
                 self.semicolon()?;
                 StmtKind::Return(value)
             }
             TokenKind::If => self.if_stmt()?,
+            TokenKind::Match => {
+                self.advance();
+                StmtKind::Match(self.header_expr()?, self.arms(Self::arm_block)?)
+            }
             TokenKind::While => {
                 self.advance();
                 StmtKind::While { cond: self.header_expr()?, body: self.block()? }
@@ -358,6 +382,48 @@ impl<'src> Parser<'_, 'src> {
             self.block()?
         };
         Ok(StmtKind::If { cond, then, otherwise })
+    }
+
+    /// The cases of a `match`, separated by commas. One is not needed after a `}`.
+    fn arms<T>(&mut self, then: impl Fn(&mut Self) -> Result<T>) -> Result<Vec<Arm<'src, T>>> {
+        self.expect(TokenKind::LBrace, "`{`")?;
+        let mut arms = Vec::new();
+        while !self.eat(TokenKind::RBrace) {
+            let start = self.peek().span.start;
+            let mut patterns = vec![self.pattern()?];
+            while self.eat(TokenKind::Pipe) {
+                patterns.push(self.pattern()?);
+            }
+            let span = self.span_from(start);
+            self.expect(TokenKind::FatArrow, "`|` or `=>`")?;
+            arms.push(Arm { patterns, then: then(self)?, span });
+            let ended = matches!(self.tokens[self.pos - 1].kind, TokenKind::RBrace | TokenKind::Semi);
+            if !self.eat(TokenKind::Comma) && !ended && self.peek().kind != TokenKind::RBrace {
+                return self.unexpected("`,` or `}`");
+            }
+        }
+        Ok(arms)
+    }
+
+    fn pattern(&mut self) -> Result<Pattern<'src>> {
+        if self.peek().text == "_" {
+            self.advance();
+            return Ok(Pattern::Any);
+        }
+        // Anything that binds tighter than the `|` between two patterns.
+        let first = self.binary(5)?;
+        Ok(if self.eat(TokenKind::DotDotEq) { Pattern::Range(first, self.binary(5)?) } else { Pattern::Value(first) })
+    }
+
+    fn arm_block(&mut self) -> Result<Block<'src>> {
+        if self.peek().kind == TokenKind::LBrace {
+            return self.block();
+        }
+        let outer = (self.value_block, self.arm);
+        (self.value_block, self.arm) = (false, true);
+        let stmt = self.stmt();
+        (self.value_block, self.arm) = outer;
+        Ok(vec![stmt?])
     }
 
     fn for_stmt(&mut self) -> Result<StmtKind<'src>> {
@@ -473,9 +539,16 @@ impl<'src> Parser<'_, 'src> {
             let kind = if self.eat(TokenKind::Dot) {
                 ExprKind::Field(Box::new(expr), self.name()?)
             } else if self.eat(TokenKind::LBracket) {
-                let index = self.expr()?;
-                self.expect(TokenKind::RBracket, "`]`")?;
-                ExprKind::Index(Box::new(expr), Box::new(index))
+                let start = if self.peek().kind == TokenKind::DotDot { None } else { Some(Box::new(self.expr()?)) };
+                if self.eat(TokenKind::DotDot) {
+                    let all = self.peek().kind == TokenKind::RBracket;
+                    let end = if all { None } else { Some(Box::new(self.expr()?)) };
+                    self.expect(TokenKind::RBracket, "`]`")?;
+                    ExprKind::Slice(Box::new(expr), [start, end])
+                } else {
+                    self.expect(TokenKind::RBracket, "`]`")?;
+                    ExprKind::Index(Box::new(expr), start.expect("there was no `..`"))
+                }
             } else {
                 return Ok(expr);
             };
@@ -497,6 +570,18 @@ impl<'src> Parser<'_, 'src> {
             TokenKind::String => {
                 self.advance();
                 ExprKind::StringLiteral(unescape(token.text))
+            }
+            TokenKind::Byte => {
+                self.advance();
+                ExprKind::Byte(unescape(token.text).as_bytes()[0])
+            }
+            TokenKind::LBracket => {
+                self.advance();
+                ExprKind::List(self.list(TokenKind::RBracket, "`,` or `]`", Self::expr)?)
+            }
+            TokenKind::Match => {
+                self.advance();
+                ExprKind::Match(Box::new(self.header_expr()?), self.arms(Self::expr)?)
             }
             TokenKind::LParen => {
                 self.advance();
@@ -521,7 +606,7 @@ impl<'src> Parser<'_, 'src> {
                 self.expect(TokenKind::LBracket, "`[`")?;
                 let element = self.ty()?;
                 self.expect(TokenKind::Semi, "`;` and a length")?;
-                let len = Box::new(self.expr()?);
+                let len = if self.eat(TokenKind::DotDot) { None } else { Some(Box::new(self.expr()?)) };
                 self.expect(TokenKind::RBracket, "`]`")?;
                 ExprKind::Soa { element, len }
             }
@@ -643,7 +728,27 @@ mod tests {
             ExprKind::If(parts) => {
                 format!("if {} {{ {} }} else {{ {} }}", show(&parts[0]), show(&parts[1]), show(&parts[2]))
             }
-            ExprKind::Soa { element, len } => format!("soa[{:?}; {}]", element.kind, show(len)),
+            ExprKind::Soa { element, len } => {
+                format!("soa[{:?}; {}]", element.kind, len.as_ref().map_or("..".into(), |len| show(len)))
+            }
+            ExprKind::Byte(b) => format!("{:?}", *b as char),
+            ExprKind::List(items) => format!("[{}]", items.iter().map(show).collect::<Vec<_>>().join(", ")),
+            ExprKind::Slice(soa, ends) => {
+                let [start, end] = ends.each_ref().map(|end| end.as_ref().map_or(String::new(), |end| show(end)));
+                format!("{}[{start}..{end}]", show(soa))
+            }
+            ExprKind::Match(value, arms) => {
+                let pattern = |p: &Pattern| match p {
+                    Pattern::Any => "_".into(),
+                    Pattern::Value(e) => show(e),
+                    Pattern::Range(a, b) => format!("{}..={}", show(a), show(b)),
+                };
+                let arm = |arm: &Arm<Expr>| {
+                    let patterns: Vec<_> = arm.patterns.iter().map(pattern).collect();
+                    format!("{} => {}", patterns.join(" | "), show(&arm.then))
+                };
+                format!("match {} {{ {} }}", show(value), arms.iter().map(arm).collect::<Vec<_>>().join(", "))
+            }
         }
     }
 
@@ -652,6 +757,40 @@ mod tests {
         match &program(&src).functions[0].body[0].kind {
             StmtKind::Return(Some(e)) => show(e),
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn lists_parts_and_matches() {
+        assert_eq!(expr("[1, a, 'x',]"), "[1, a, 'x']");
+        assert_eq!(expr("soa[i32; ..]"), "soa[I32; ..]");
+        assert_eq!(
+            expr("a[..] == b[1..] + c[..n - 1] * d[1..2]"),
+            "(a[..] Eq (b[1..] Add (c[..(n Sub 1)] Mul d[1..2])))"
+        );
+        let text = "match x { 1 | 2..=3 => a, -4 => b, Kind.Big => { 5 }, _ => c }";
+        assert!(error(&format!("fn f() {{ return {text}; }}")).0.starts_with("expected an expression, found `{`"));
+        let text = "match x { 1 | 2..=3 => a, -4 => b, 'c' | K.Big => c }";
+        assert_eq!(expr(text), "match x { 1 | 2..=3 => a, (Neg 4) => b, 'c' | K.Big => c }");
+        // As a statement: a block needs no comma behind it, and a single statement no `;`.
+        let src = "fn f() { match x { 1 => { g(); } 2 => h(), 3 => return, _ => { } } match y { true => a = 1, _ => break } }";
+        let program = program(src);
+        let [StmtKind::Match(_, first), StmtKind::Match(_, second)] =
+            [0, 1].map(|i| &program.functions[0].body[i].kind)
+        else {
+            panic!("{program:#?}")
+        };
+        assert_eq!(first.iter().map(|arm| arm.then.len()).collect::<Vec<_>>(), [1, 1, 1, 0]);
+        assert!(matches!(second[0].then[0].kind, StmtKind::Assign { .. }));
+        let program = self::program("enum Kind { Small, Big, } enum One { A }");
+        assert_eq!(program.enums.iter().map(|e| e.variants.len()).collect::<Vec<_>>(), [2, 1]);
+        for (src, message, at) in [
+            ("fn f() { match x { 1 => g() 2 => h() } }", "expected `;`", ""),
+            ("fn f() { match x { 1 g() } }", "expected `|` or `=>`, found `g`", "g"),
+            ("fn f() { let a = [1 2]; }", "expected `,` or `]`, found `2`", "2"),
+            ("enum K { A B }", "expected `,` or `}`, found `B`", "B"),
+        ] {
+            assert_eq!(error(src), (message.into(), at), "{src}");
         }
     }
 
@@ -678,7 +817,7 @@ mod tests {
         let [update, main] = &p.functions[..] else { panic!() };
         assert_eq!((update.name.text, main.name.text), ("update_particles", "main"));
         let TypeKind::Ref { mutable: true, target } = &update.params[0].ty.kind else { panic!() };
-        let TypeKind::Soa { element, len: None } = &target.kind else { panic!() };
+        let TypeKind::Soa { element, len: None, .. } = &target.kind else { panic!() };
         assert!(matches!(element.kind, TypeKind::Struct("Particle")));
         assert!(matches!(update.ret.as_ref().unwrap().kind, TypeKind::F32));
 
@@ -797,7 +936,7 @@ mod tests {
         let Ref { mutable: false, target } = types[7] else { panic!() };
         assert!(matches!(target.kind, Soa { len: None, .. }));
         let Ref { mutable: true, target } = types[8] else { panic!() };
-        let Soa { element, len: Some(len) } = &target.kind else { panic!() };
+        let Soa { element, len: Some(len), .. } = &target.kind else { panic!() };
         assert!(matches!(element.kind, F32));
         assert_eq!(show(len), "(2 Mul N)");
         assert_eq!(expr("n as usize + 1"), "((n as Usize) Add 1)");
@@ -851,7 +990,7 @@ mod tests {
         assert_eq!(error("fn f() {").0, "expected `}`, found end of file");
         assert_eq!(
             error("let x = 1;").0,
-            "expected `fn`, `struct`, `extern`, `import`, `comptime fn` or `comptime let`, found `let`"
+            "expected `fn`, `struct`, `enum`, `extern`, `import`, `comptime fn` or `comptime let`, found `let`"
         );
         assert_eq!(error("fn f() { a < b < c; }"), ("comparisons cannot be chained; join them with `&&`".into(), "<"));
         assert_eq!(error("fn f() { 18446744073709551616; }"), ("number is too large".into(), "18446744073709551616"));
@@ -883,7 +1022,7 @@ mod tests {
                 "expected an expression, found `{`",
                 "expected an expression, found `=`",
                 "expected an expression, found `)`",
-                "expected `fn`, `struct`, `extern`, `import`, `comptime fn` or `comptime let`, found `7`",
+                "expected `fn`, `struct`, `enum`, `extern`, `import`, `comptime fn` or `comptime let`, found `7`",
                 "expected an expression, found `;`",
                 "expected an expression, found `}`",
             ]

@@ -136,12 +136,17 @@ impl<'a> Passes<'a> {
             }
             TypedExprKind::Struct(fields) => fields.iter().all(|(_, value)| self.expr(value)),
             TypedExprKind::If(parts) => parts.iter().all(|part| self.expr(part)),
+            TypedExprKind::With(local, parts) => {
+                self.inner.push(*local);
+                parts.iter().all(|part| self.expr(part))
+            }
             TypedExprKind::Str(_)
             | TypedExprKind::Function(_)
             | TypedExprKind::Borrow(_)
             | TypedExprKind::Soa(_)
             | TypedExprKind::Print(_)
-            | TypedExprKind::PrintTo(..) => false,
+            | TypedExprKind::PrintTo(..)
+            | TypedExprKind::Builtin(..) => false,
         }
     }
 

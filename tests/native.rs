@@ -1,7 +1,8 @@
 //! End to end: runs the real compiler, clang, and the programs they produce. Needs clang and a CPU with AVX and FMA.
 
+use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 const SAMPLE: &str = include_str!("../examples/particles.apx");
 
@@ -76,7 +77,7 @@ fn sample_program_builds_and_runs() {
 fn sample_ir_has_the_promised_annotations() {
     let ir = llvm("sample_ir", SAMPLE);
     for (i, column) in ["x", "y", "vx", "vy"].iter().enumerate() {
-        assert!(ir.contains(&format!("ptr noalias align 64 %particles.0.{column}")), "{ir}");
+        assert!(ir.contains(&format!("ptr noalias align 4 %particles.0.{column}")), "{ir}");
         assert!(
             ir.contains(&format!(
                 "%swarm.0.{column} = call noalias align 64 ptr @apx.rt.alloc(i64 400000, i64 {})",
@@ -108,7 +109,7 @@ fn ordinary_loops_stay_exact_and_checked() {
     assert!(function(&ir, "@apx.checked(", "\n}").contains("call void @apx.rt.fail"));
     let fast = function(&ir, "@apx.fast(", "\n}");
     assert!(!fast.contains("@apx.rt.fail") && fast.contains("call float @llvm.sqrt.f32"), "{fast}");
-    assert!(fast.contains("ptr noalias readonly align 64 %ps.0.x"), "{fast}");
+    assert!(fast.contains("ptr noalias readonly align 4 %ps.0.x"), "{fast}");
     assert!(ir.contains("call double @llvm.sqrt.f64"));
 }
 
@@ -1003,7 +1004,7 @@ fn parallel_loops_vectorize_in_their_own_function() {
     let src = SAMPLE.replace("simd for", "parallel simd for");
     let ir = llvm("parallel_ir", &src);
     let chunk = function(&ir, "define internal void @apx.update_particles.parallel.0(", "\n}");
-    assert!(chunk.contains("ptr noalias align 64 %particles.0.x") && chunk.contains("!llvm.loop !2"), "{chunk}");
+    assert!(chunk.contains("ptr noalias align 4 %particles.0.x") && chunk.contains("!llvm.loop !2"), "{chunk}");
     assert!(!llvm("serial_ir", SAMPLE).contains("@apx.rt.parallel("));
     let out = temp("parallel.s");
     let output = apex("parallel_asm", "build", &src, &["-o", out.to_str().unwrap()]);
@@ -1279,6 +1280,228 @@ fn soa_lengths_from_run_time() {
     }
 }
 
+/// What a Python program with the same steps prints.
+#[test]
+fn soas_grow_and_shrink() {
+    let src = r#"
+        struct V { a: f32, b: u8, c: f64 }
+        enum Color { Red, Green }
+        struct W { n: i32, color: Color, on: bool }
+        comptime let NONE = nothing();
+        comptime fn nothing() -> soa[i32; ..] { let none = soa[i32; ..]; return none; }
+        fn make(n: usize) -> soa[i32; ..] {
+            let mut xs = soa[i32; ..];
+            for i in 0..n { push(&mut xs, i as i32); if i == 50 { let other = make(3); return other; } }
+            return xs;
+        }
+        fn grow_all(xs: &mut soa[i32; ..], n: usize) { for i in 0..n { let k = xs.len; push(xs, k as i32); xs[i] += 1; } }
+        fn deep(xs: &mut soa[i32; ..], n: i32) { if n > 0 { push(xs, n); deep(xs, n - 1); } }
+        fn bump(xs: &mut soa[i32]) { simd for x in xs { x += 1; } }
+        fn sum(xs: &soa[i32]) -> i32 { let mut t = 0; simd for x in xs { t += x; } return t; }
+        fn fsum(xs: &soa[V]) -> f64 { let mut t: f64 = 0.0; simd for x in xs { t += x.a as f64 + x.b as f64 + x.c; } return t; }
+        fn stop(n: usize) -> usize { for i in 0..n { let mut a = make(i); let b = make(2); if a.len > 4 { return a.len + b.len; } push(&mut a, 1); } return 0; }
+        fn main() { print(in_loop(5));
+            let mut xs = make(10);
+            print(xs.len, make_len(51), stop(9), NONE.len);
+            grow_all(&mut xs, 15); print(xs.len, sum(&xs), xs[0], xs[14], xs[24]);
+            deep(&mut xs, 4); print(xs.len, xs[25], xs[28]);
+            for start in 0..9 { bump(&mut xs[start..]); } print(sum(&xs), sum(&xs[3..]), xs[0], xs[8], xs[28]);
+            for x in &mut xs[27..] { x = 7; } print(xs[26], xs[27], xs[28]);
+            for i in 0..3 { push(&mut xs, pop(&mut xs) + xs[pop(&mut xs) as usize]); } print(xs.len, xs[xs.len - 1]);
+            let mut vs = soa[V; ..];
+            for i in 0..1000 { push(&mut vs, V { a: i as f32, b: i as u8, c: 0.5 }); }
+            print(fsum(&vs), fsum(&vs[1..]), fsum(&vs[1..18]), fsum(&vs[7..7]));
+            let mut ws = [W { n: 1, color: Color.Green, on: true }, W { n: 2, color: Color.Red, on: false }];
+            for w in ws { w.on = !w.on; if w.color == Color.Green { w.color = Color.Red; } print(w.n, w.color, w.on); }
+            let mut more: soa[W; ..] = [W { n: 3, color: Color.Green, on: true }];
+            append(&mut more, &ws); append(&mut more, &ws[1..]); let last = pop(&mut more); print(more.len, last.n, last.color, last.on, more[0].color);
+            let mut total: usize = 0;
+            for i in 0..1000 { let own = make(i % 40); total += own.len; for k in 0..own.len { total += own[k] as usize; } }
+            print(total);
+            let mut n: usize = 0;
+            while true { let t = make(5); n += t.len; if n > 20 { break; } if n > 10 { continue; } }
+            print(n);
+            resize(&mut xs, 0); print(xs.len, sum(&xs)); push(&mut xs, 4); print(xs[0]);
+            let mut all = soa[i64; 64];
+            parallel for i in 0..64 { let mut own = soa[i64; ..]; for k in 0..i { push(&mut own, k as i64); } for o in own { all[i] += o; } }
+            let mut t: i64 = 0; for a in all { t += a; } print(t);
+        }
+        fn make_len(n: usize) -> usize { let a = make(n); return a.len; }
+        fn in_loop(n: usize) -> i32 { let mut t = 0; for i in 0..n { let own = make(3); t += own[0] + own[1]; } for i in 0..n { let mut b = soa[i32; n]; b[i] = 2; t += b[i]; } return t; }
+    "#;
+    let expected = "15\n10 3 7 0\n25 315 1 15 24\n29 4 1\n550 538 2 18 10\n12 7 7\n26 68\n624716 624715.5 314.5 0
+1 Red false\n2 Red true\n3 2 Red true Green\n266500\n25\n0 0\n4\n41664\n";
+    let output = apex("grow", "run", src, &[]);
+    assert_eq!((printed(&output).as_str(), stderr(&output).as_str()), (expected, ""));
+}
+
+#[test]
+fn loops_over_soas_that_change() {
+    let src = r#"
+        fn f(xs: &mut soa[i32], n: usize) -> i32 {
+            let mut t = 0;
+            for i in 0..n { let part = &xs[i..]; t += part[0] * part.len as i32; }
+            for i in 0..n { let part = &mut xs[i..i + 1]; part[0] += 1; }
+            for i in 0..n { let text = "abcdef"; t += text[i] as i32; }
+            for i in 0..n { let a = [1, 2, 3, 4]; t += a[i]; }
+            return t;
+        }
+        fn main() { h(); let mut o = soa[u8; ..]; sizes("hal", &mut o); print(o); let mut xs = [1, 2, 3, 4, 5]; print(f(&mut xs, 4), xs[0], xs[3], xs[4]); }
+        struct P { x: i32, y: i32 }
+        fn g(xs: &mut soa[P; ..], n: usize) -> i32 {
+            let mut t = 0;
+            for i in 0..n { let m = &mut xs; push(m, P { x: 1, y: i as i32 }); }
+            for i in 0..n { let m = &mut xs; t += m[0].x + m[i].y; }
+            for i in 0..n { xs[i].x += 1; push(xs, xs[i]); t += xs[i].x; }
+            return t;
+        }
+        fn h() { let mut xs = soa[P; ..]; print(g(&mut xs, 20), xs.len); }
+        fn sizes(text: &soa[u8], out: &mut soa[u8; ..]) { for i in 0..3 { append(out, &text[i..]); append(out, "-"); } for c in text { push(out, c + 1); } }
+    "#;
+    let output = apex("parts", "run", src, &[]);
+    let expected = "250 40\nhal-al-l-ibm\n434 2 5 5\n";
+    assert_eq!((printed(&output).as_str(), stderr(&output).as_str()), (expected, ""));
+}
+
+#[test]
+fn a_match_can_change_what_it_looked_at() {
+    let src = r#"
+        enum K { A, B }
+        fn grow(t: &mut soa[u8; ..]) -> i32 { for i in 0..50000 { push(t, 'z'); } return 2; }
+        fn main() {
+            let mut t = soa[u8; ..]; append(&mut t, "ab");
+            for i in 0..3 {
+                match t { "ab" => push(&mut t, 'c'), "abc" => { resize(&mut t, 0); } _ => { append(&mut t, "ab"); } }
+                print(i, t);
+            }
+            let n = match t { "ab" => grow(&mut t), _ => 0 }; print(n, t.len);
+            let mut k = K.A; for i in 0..3 { match k { K.A => k = K.B, K.B => k = K.A } print(k); }
+        }
+    "#;
+    let output = apex("match_change", "run", src, &[]);
+    let expected = "0 abc\n1 \n2 ab\n2 50002\nB\nA\nB\n";
+    assert_eq!((printed(&output).as_str(), stderr(&output).as_str()), (expected, ""));
+}
+
+#[test]
+fn errors_in_lists_parts_and_files_stop_the_program() {
+    std::thread::scope(|scope| {
+        for (i, (body, message, at)) in [
+            ("pop(&mut g); pop(&mut g);", "there is nothing left to `pop`", 14),
+            ("let p = &xs[n + 1..n + 9];", "this part ends at 9, but the length is 3", 20),
+            ("let p = &xs[n + 2..n + 1];", "this part starts at 2, which is after its end at 1", 13),
+            ("let p = &text[n + 4..];", "this part starts at 4, which is after its end at 3", 15),
+            ("print(text[n + 3]);", "index 3 is out of range for length 3", 12),
+            ("for i in 0..5 { push(&mut g, xs[i]); }", "index 3 is out of range for length 3", 33),
+            ("resize(&mut g, n - 1);", "a `soa` cannot have a length of 18446744073709551615", 16),
+            ("let f = read_file(\"not here.txt\");", "cannot read `not here.txt`", 19),
+            ("let f = read_file(\".\");", "cannot read `.`", 19),
+            ("write_file(\"not/here.txt\", text);", "cannot write `not/here.txt`", 12),
+            ("print(arg(n));", "there is no argument 0: the program got 0", 11),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            scope.spawn(move || {
+                let src = format!(
+                    "fn main() {{\nlet xs = [1, 2, 3]; let mut g: soa[i32; ..] = [5]; let n = arg_count(); let text = \"abc\";\n{body}\n}}"
+                );
+                let output = apex(&format!("list_error{i}"), "run", &src, &[]);
+                let text = stderr(&output);
+                assert_eq!(output.status.code(), Some(101), "{body}\n{text}");
+                assert!(text.starts_with(&format!("error: {message}\n --> ")), "{text}");
+                assert!(text.trim_end().ends_with(&format!("list_error{i}.apx:3:{at}")), "{text}");
+            });
+        }
+    });
+}
+
+#[test]
+fn growing_soas_on_the_gpu() {
+    let src = "enum Side { Left, Right } struct P { x: f32, side: Side }
+        fn add(ps: &mut soa[P; ..], n: usize) { for i in 0..n { push(ps, P { x: i as f32, side: Side.Left }); } }
+        fn move_all(ps: &mut soa[P]) { gpu for p in ps { p.x += 1.0; if p.x > 5.0 { p.side = Side.Right; } } }
+        fn first(ps: &soa[P]) -> f32 { return ps[0].x; }
+        fn main() {
+            let mut ps = soa[P; ..];
+            move_all(&mut ps);
+            add(&mut ps, 50000); move_all(&mut ps);
+            // The card has the newest numbers now, and the columns move to another place.
+            add(&mut ps, 50000); move_all(&mut ps);
+            print(ps.len, ps[7].x, ps[7].side, ps[50007].x, ps[50001].side, first(&ps[3..]));
+            let last = pop(&mut ps); push(&mut ps, last); resize(&mut ps, 100001); move_all(&mut ps);
+            print(last.x, ps[99999].x, ps[100000].x);
+            let mut flags = soa[bool; 1000]; let scale = [2.0, 3.0];
+            for round in 0..3 { gpu for i in 0..flags.len { flags[i] = !flags[i] || i as f64 * scale[1] < 30.0; } }
+            let mut on = 0; for flag in flags { if flag { on += 1; } } print(on, flags[9]);
+            gpu for p in ps { p.x = 0.0; } let mut copy = soa[P; ..]; append(&mut copy, &ps[1..]); print(copy.len, copy[5].x);
+        }";
+    for output in on_gpu_and_cpu("gpu_lists", src) {
+        let expected = "100000 9 Right 8 Left 5\n50000 50001 1\n1000 true\n100000 0\n";
+        assert_eq!((printed(&output).as_str(), stderr(&output).as_str()), (expected, ""));
+    }
+}
+
+/// Runs the program with something on standard input.
+fn with_input(mut program: Command, input: &[u8]) -> Output {
+    let mut child = program.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn files_input_and_arguments() {
+    let path = temp("text é.txt");
+    let src = "fn load(path: &soa[u8]) -> soa[u8; ..] { let mut all = read_file(path); push(&mut all, '!'); return all; }
+        fn main() {
+            for i in 0..arg_count() { print(i, arg(i), arg(i).len); }
+            let path = arg(0);
+            write_file(path, \"one\\ntwo\\n\"); let back = load(path);
+            print(file_exists(path), file_exists(\".\"), file_exists(\"nope\"), back.len, back == \"one\\ntwo\\n!\");
+            write_file(path, \"\"); let empty = read_file(path); print(empty.len);
+            let mut line = soa[u8; ..]; let mut big = soa[u8; ..];
+            while read_line(&mut line) {
+                print(line.len, line, match line { \"quit\" => 1, \"\" => 2, _ => 3 });
+                append(&mut big, &line);
+            }
+            for i in 0..18 { let size = big.len; let mut copy = soa[u8; ..]; append(&mut copy, &big); append(&mut big, &copy); }
+            write_file(path, &big); let all = read_file(path); print(all.len, all == big, line.len);
+        }";
+    let mut program = prepare("files", "run", src);
+    program.args([path.to_str().unwrap(), "two words", ""]);
+    let output = with_input(program, "héllo\r\n\nquit\nend".as_bytes());
+    let name = path.display();
+    let expected = format!(
+        "0 {name} {}\n1 two words 9\n2  0\ntrue false false 9 true\n0\n6 héllo 3\n0  2\n4 quit 1\n3 end 3\n{} true 0\n",
+        name.to_string().len(),
+        13 << 18
+    );
+    assert_eq!((printed(&output), stderr(&output)), (expected, String::new()));
+    // Files keep every byte as it is, also on Windows.
+    assert_eq!(std::fs::read(&path).unwrap()[..13], *"hélloquitend".as_bytes());
+}
+
+#[test]
+fn words_example() {
+    let src = include_str!("../examples/words.apx");
+    let output = with_input(prepare("words", "run", src), b"To be, or not to be:\nthat is the question");
+    assert!(printed(&output).starts_with("8 different words\n2 to\n2 be\n1 or\n"), "{}", printed(&output));
+    // Enough different words to need more room several times.
+    let text: String =
+        (0..30000).map(|i| format!("{}x ", "abcdefghij".repeat(i % 7)) + &"ab".repeat(i / 300)).collect();
+    std::fs::write(temp("words.txt"), &text).unwrap();
+    let mut counts = std::collections::BTreeMap::new();
+    for word in text.split_whitespace() {
+        *counts.entry(word).or_insert(0) += 1;
+    }
+    let output = apex("words_file", "run", src, &[temp("words.txt").to_str().unwrap(), "1"]);
+    let (word, count) = counts.iter().max_by_key(|(_, count)| **count).unwrap();
+    let all = printed(&output);
+    let (different, most) = all.trim_end().split_once('\n').unwrap();
+    assert_eq!(different, format!("{} different words", counts.len()));
+    assert_eq!(most.split_once(' ').unwrap().0, count.to_string(), "{word}");
+}
+
 #[test]
 fn if_values_only_compute_one_side() {
     all_true(
@@ -1333,19 +1556,24 @@ fn every_error_is_reported() {
 fn readme_examples_work() {
     let readme = include_str!("../README.md").replace("\r\n", "\n");
     let examples: Vec<_> = readme.split("```rust\n").skip(1).map(|rest| rest.split("```").next().unwrap()).collect();
-    assert_eq!(examples.len(), 8);
+    assert_eq!(examples.len(), 11);
     for (i, example) in examples.into_iter().enumerate() {
         let name = format!("readme{i}");
-        let output = apex(&name, if example.contains("fn main") { "run" } else { "check" }, example, &[]);
+        let command = if example.contains("fn main") { "run" } else { "check" };
+        // One of them writes a file.
+        let output = prepare(&name, command, example).current_dir(temp("")).output().unwrap();
         assert!(output.status.success() && stderr(&output).is_empty(), "{example}\n{}", stderr(&output));
         let text = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
         assert_eq!(
             text.trim_end(),
             [
                 "100000",
+                "Medium needs a bag",
                 "1.5",
+                "25 97 24\n2\n3\n5",
+                "one, two, 3 11 2 2 true",
                 "true true",
-                &format!("{}: ok", temp("readme3.apx").display()),
+                &format!("{}: ok", temp("readme6.apx").display()),
                 "2 2",
                 "1 10000",
                 "256 1 5050",

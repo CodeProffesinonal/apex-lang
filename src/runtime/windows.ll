@@ -20,6 +20,22 @@ declare i64 @SetThreadAffinityMask(ptr, i64)
 declare i32 @GetLogicalProcessorInformationEx(i32, ptr, ptr)
 declare ptr @LoadLibraryExA(ptr, ptr, i32)
 declare ptr @GetProcAddress(ptr, ptr)
+declare ptr @memchr(ptr, i32, i64)
+declare i32 @MultiByteToWideChar(i32, i32, ptr, i32, ptr, i32)
+declare i32 @WideCharToMultiByte(i32, i32, ptr, i32, ptr, i32, ptr, ptr)
+declare ptr @_wfopen(ptr, ptr)
+declare i64 @fread(ptr, i64, i64, ptr)
+declare i64 @fwrite(ptr, i64, i64, ptr)
+declare i32 @fgetc(ptr)
+declare i32 @ferror(ptr)
+declare i32 @fclose(ptr)
+declare i32 @_fseeki64(ptr, i64, i32)
+declare i64 @_ftelli64(ptr)
+declare void @_lock_file(ptr)
+declare void @_unlock_file(ptr)
+declare i32 @_fgetc_nolock(ptr)
+declare i32 @_configure_wide_argv(i32)
+declare ptr @__p___wargv()
 
 ; Writes a message with two numbers to stderr.
 define internal void @apx.os.complain(ptr %message, i64 %a, i64 %b) {
@@ -34,6 +50,95 @@ define internal void @apx.os.write(ptr %text, i64 %bytes) {
   %stdout = call ptr @GetStdHandle(i32 -11)
   %size = trunc i64 %bytes to i32
   %ok = call i32 @WriteFile(ptr %stdout, ptr %text, i32 %size, ptr %written, ptr null)
+  ret void
+}
+
+; The first `\n` in a text that Windows would rather see as `\r\n`, or null.
+define internal ptr @apx.os.line_end(ptr %text, i64 %bytes) {
+  %at = call ptr @memchr(ptr %text, i32 10, i64 %bytes)
+  ret ptr %at
+}
+
+@apx.os.read_mode = private constant [3 x i16] [i16 114, i16 98, i16 0]
+@apx.os.write_mode = private constant [3 x i16] [i16 119, i16 98, i16 0]
+
+; Opens a file whose name is in UTF-8, or returns null. No path has more than 32767 characters.
+define internal ptr @apx.os.open(ptr %path, i1 %write) {
+  %wide = alloca [32768 x i16], align 2
+  %size = call i32 @MultiByteToWideChar(i32 65001, i32 8, ptr %path, i32 -1, ptr %wide, i32 32768)
+  %bad = icmp eq i32 %size, 0
+  br i1 %bad, label %none, label %open
+open:
+  %mode = select i1 %write, ptr @apx.os.write_mode, ptr @apx.os.read_mode
+  %file = call ptr @_wfopen(ptr %wide, ptr %mode)
+  ret ptr %file
+none:
+  ret ptr null
+}
+
+; The size of a file that has just been opened. Negative if it has none.
+define internal i64 @apx.os.size(ptr %file) {
+  %end = call i32 @_fseeki64(ptr %file, i64 0, i32 2)
+  %size = call i64 @_ftelli64(ptr %file)
+  %start = call i32 @_fseeki64(ptr %file, i64 0, i32 0)
+  ret i64 %size
+}
+
+define internal ptr @apx.os.stdin() {
+  %stdin = call ptr @__acrt_iob_func(i32 0)
+  ret ptr %stdin
+}
+
+; Keeps other threads from reading until `release`, so that `next_byte` does not have to.
+define internal void @apx.os.hold(ptr %file) {
+  call void @_lock_file(ptr %file)
+  ret void
+}
+
+define internal void @apx.os.release(ptr %file) {
+  call void @_unlock_file(ptr %file)
+  ret void
+}
+
+define internal i32 @apx.os.next_byte(ptr %file) {
+  %c = call i32 @_fgetc_nolock(ptr %file)
+  ret i32 %c
+}
+
+; The arguments of the program, without its own name.
+@apx.os.arg_count = internal global i64 0
+@apx.os.arg_list = internal global ptr null
+
+; Keeps the arguments in UTF-8. What `main` gets is in an older encoding that lacks most letters.
+define internal void @apx.os.args(i32 %count, ptr %args) {
+entry:
+  %ready = call i32 @_configure_wide_argv(i32 1)
+  %wide.at = call ptr @__p___wargv()
+  %wide = load ptr, ptr %wide.at
+  %all = sext i32 %count to i64
+  %others = add i64 %all, -1
+  %number = call i64 @llvm.smax.i64(i64 %others, i64 0)
+  store i64 %number, ptr @apx.os.arg_count
+  %bytes = shl i64 %number, 3
+  %list = call ptr @apx.rt.alloc(i64 %bytes, i64 0)
+  store ptr %list, ptr @apx.os.arg_list
+  br label %next
+next:
+  %i = phi i64 [ 0, %entry ], [ %behind, %convert ]
+  %more = icmp ult i64 %i, %number
+  br i1 %more, label %convert, label %end
+convert:
+  %behind = add i64 %i, 1
+  %from.at = getelementptr inbounds ptr, ptr %wide, i64 %behind
+  %from = load ptr, ptr %from.at
+  %size = call i32 @WideCharToMultiByte(i32 65001, i32 0, ptr %from, i32 -1, ptr null, i32 0, ptr null, ptr null)
+  %size.long = zext i32 %size to i64
+  %text = call ptr @apx.rt.alloc(i64 %size.long, i64 0)
+  %written = call i32 @WideCharToMultiByte(i32 65001, i32 0, ptr %from, i32 -1, ptr %text, i32 %size, ptr null, ptr null)
+  %to.at = getelementptr inbounds ptr, ptr %list, i64 %i
+  store ptr %text, ptr %to.at
+  br label %next
+end:
   ret void
 }
 

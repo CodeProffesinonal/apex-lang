@@ -27,12 +27,16 @@ fn main() -> ExitCode {
 fn run() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    // What follows the file belongs to the program.
+    let own = if args.first() == Some(&"run") { args.len().min(2) } else { args.len() };
+    let (args, passed) = args.split_at(own);
     let (command, path, out) = match args[..] {
         ["bench"] => return finish(bench::run()),
         [command @ ("tokens" | "parse" | "check" | "emit-llvm" | "emit-asm" | "run"), path] => (command, path, None),
         [command @ ("emit-llvm" | "emit-asm" | "build"), path, "-o", out] => (command, path, Some(out)),
         _ => {
-            eprintln!("usage: apex <tokens|parse|check|emit-llvm|emit-asm|run> <file.apx>");
+            eprintln!("usage: apex <tokens|parse|check|emit-llvm|emit-asm> <file.apx>");
+            eprintln!("       apex run <file.apx> [arguments for the program]");
             eprintln!("       apex <emit-llvm|emit-asm|build> <file.apx> -o <out>");
             eprintln!("       apex bench");
             return ExitCode::FAILURE;
@@ -63,7 +67,7 @@ fn run() -> ExitCode {
         }
     };
     finish(match (command, out) {
-        ("run", _) => run_native(&llvm, &libraries),
+        ("run", _) => run_native(&llvm, &libraries, passed),
         ("build", Some(out)) => build_native(&llvm, &libraries, out),
         // `-` is standard output.
         ("emit-asm", out) => clang("clang", "ir", &llvm, &[], out.unwrap_or("-"), true),
@@ -181,10 +185,10 @@ fn run_clang(program: &str, args: &[&str], source: &str) -> Result<Vec<u8>> {
 }
 
 /// Builds to a temporary file, runs it and exits with its exit code.
-fn run_native(llvm: &str, libraries: &[Rc<str>]) -> Result<()> {
+fn run_native(llvm: &str, libraries: &[Rc<str>], args: &[&str]) -> Result<()> {
     let exe = std::env::temp_dir().join(format!("apex-{}.exe", std::process::id()));
     build_native(llvm, libraries, &exe.to_string_lossy())?;
-    let status = Command::new(&exe).status();
+    let status = Command::new(&exe).args(args).status();
     std::fs::remove_file(&exe)?;
     std::process::exit(status?.code().unwrap_or(1));
 }

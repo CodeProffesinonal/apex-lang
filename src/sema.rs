@@ -24,6 +24,7 @@ pub fn check<'src>(program: &Program<'src>) -> std::result::Result<TypedModule<'
         program,
         struct_ids: HashMap::new(),
         structs: Vec::new(),
+        enum_ids: HashMap::new(),
         function_ids: HashMap::new(),
         constant_ids: HashMap::new(),
         signatures: program.functions.iter().map(|_| RefCell::default()).collect(),
@@ -34,12 +35,22 @@ pub fn check<'src>(program: &Program<'src>) -> std::result::Result<TypedModule<'
 
     // Names first, so declaration order does not matter.
     globals.struct_ids = globals.ids("struct", program.structs.iter().map(|s| s.name));
+    globals.enum_ids = globals.ids("enum", program.enums.iter().map(|e| e.name));
     globals.function_ids = globals.ids("function", program.functions.iter().map(|f| f.name));
     globals.constant_ids = globals.ids("constant", program.constants.iter().map(|c| c.name));
     for f in &program.functions {
         if f.name.text == PRINT_TO || printer(f.name.text).is_some() || Math::from_name(f.name.text).is_some() {
             let message = format!("`{}` is built in and cannot be redefined", f.name.text);
             globals.report(err::<()>(f.name.span, message));
+        }
+    }
+    for e in &program.enums {
+        globals.report(no_duplicates(e.variants.iter().copied(), "variant"));
+        if globals.struct_ids.contains_key(e.name.text) {
+            globals.report(err::<()>(e.name.span, format!("`{}` is already the name of a struct", e.name.text)));
+        }
+        if e.variants.is_empty() {
+            globals.report(err::<()>(e.name.span, format!("enum `{}` needs at least one variant", e.name.text)));
         }
     }
     for s in &program.structs {
@@ -57,6 +68,12 @@ pub fn check<'src>(program: &Program<'src>) -> std::result::Result<TypedModule<'
         }
     }
     globals.stop_on_errors()?;
+    // In the order that `Globals::element` expects.
+    let plain = PLAIN.iter().map(|&(name, base)| (name, Ty::value(base)));
+    let enums = program.enums.iter().enumerate().map(|(id, e)| (e.name.text, Ty::value(Base::Enum(id))));
+    for (name, ty) in plain.chain(enums) {
+        globals.structs.push(StructDef { name, fields: vec![FieldDef { name: "value", ty }] });
+    }
 
     let constants: Vec<_> = (0..program.constants.len()).filter_map(|id| globals.constant(id).ok()).collect();
     let bodies: Vec<_> = (0..program.functions.len()).filter_map(|id| globals.body(id).ok()).collect();
@@ -72,6 +89,16 @@ pub fn check<'src>(program: &Program<'src>) -> std::result::Result<TypedModule<'
             let name = bodies[callee].function.name;
             let why = "only functions without borrows, loops, `print`, `extern` calls or recursion can";
             globals.report(err::<()>(span, format!("`{name}` cannot run inside a `simd for`: {why}")));
+        }
+    }
+    let starts_gpu = settle(bodies.len(), |id, starts| {
+        let facts = &bodies[id].facts;
+        facts.starts_gpu || facts.calls.iter().any(|&callee| starts[callee])
+    });
+    for &(callee, span) in bodies.iter().flat_map(|body| &body.facts.part_calls) {
+        if starts_gpu[callee] {
+            let name = bodies[callee].function.name;
+            globals.report(err::<()>(span, format!("`{name}` can start a `gpu for`, {NO_PARTS_ON_GPU}")));
         }
     }
     let uses_str = settle(bodies.len(), |id, uses| {
@@ -91,7 +118,7 @@ pub fn check<'src>(program: &Program<'src>) -> std::result::Result<TypedModule<'
     for &(callee, span) in bodies.iter().flat_map(|body| &body.facts.gpu_calls) {
         if needs_cpu[callee] && !uses_str[callee] {
             let name = bodies[callee].function.name;
-            let why = "it needs an `extern` function, `print_to`, or a `soa` whose length is not a constant";
+            let why = "it needs files, an `extern` function, `print_to`, or a `soa` whose length is not a constant";
             globals.report(err::<()>(span, format!("`{name}` cannot run inside a `gpu for`: {why}")));
         }
     }
@@ -119,10 +146,26 @@ pub fn check<'src>(program: &Program<'src>) -> std::result::Result<TypedModule<'
             called.extend(&facts[id].calls);
         }
     }
-    Ok(TypedModule { structs, constants, functions, libraries: program.libraries.clone() })
+    let enums = program.enums.iter().map(|e| e.variants.iter().map(|variant| variant.text).collect()).collect();
+    Ok(TypedModule { structs, enums, constants, functions, libraries: program.libraries.clone() })
 }
 
 const NO_STR_ON_GPU: &str = "which cannot be used inside a `gpu for`; move it out of the loop, or use a `parallel for`";
+
+/// `runtime/gpu.ll` keeps track of whole columns.
+const NO_PARTS_ON_GPU: &str =
+    "which cannot use a part of a `soa`; borrow all of it, and choose the indexes in the loop";
+
+/// The types that a `soa` can hold without a struct, apart from enums.
+const PLAIN: [(&str, Base); 7] = [
+    ("u8", Base::U8),
+    ("i32", Base::I32),
+    ("i64", Base::I64),
+    ("usize", Base::Usize),
+    ("f32", Base::F32),
+    ("f64", Base::F64),
+    ("bool", Base::Bool),
+];
 
 /// Marks every item that is `ok` given the items marked so far, until there are no more. Items that are only `ok` because
 /// of each other never get marked.
@@ -160,7 +203,9 @@ enum Progress<T> {
 struct Globals<'p, 'src> {
     program: &'p Program<'src>,
     struct_ids: HashMap<&'src str, StructId>,
+    /// Those of the program, then one for each type in `PLAIN` and for each enum.
     structs: Vec<StructDef<'src>>,
+    enum_ids: HashMap<&'src str, EnumId>,
     function_ids: HashMap<&'src str, FunctionId>,
     constant_ids: HashMap<&'src str, ConstantId>,
     signatures: Vec<RefCell<Progress<Signature>>>,
@@ -257,7 +302,14 @@ impl<'src> Globals<'_, 'src> {
                 return Ok((ty, value));
             }
             ExprKind::Call(name, args) if self.function_ids.contains_key(name.text) => {
-                checker.call(*name, args, e.span, true)?
+                checker.call(*name, args, e.span, Stored::Constant)?
+            }
+            ExprKind::List(items) => {
+                let (mut body, local, ty) = checker.list(false, "list", want, items, e.span)?;
+                let load = TypedExprKind::Load(Place { root: local, path: Vec::new(), ty });
+                body.push(TypedStmt::Return(Some(TypedExpr { kind: load, ty, span: e.span })));
+                let value = self.run(checker.locals, body, ty, what)?;
+                return Ok((known_length(ty, &value), value));
             }
             _ => checker.expr(e, want)?,
         };
@@ -268,7 +320,8 @@ impl<'src> Globals<'_, 'src> {
         if ty.by != By::Value || ty.base == Base::Nothing {
             return err(e.span, format!("a constant needs a value, not {}", self.show(ty)));
         }
-        Ok((ty, self.run(checker.locals, vec![TypedStmt::Return(Some(typed))], ty, what)?))
+        let value = self.run(checker.locals, vec![TypedStmt::Return(Some(typed))], ty, what)?;
+        Ok((known_length(ty, &value), value))
     }
 
     /// `outside` has the names around the block, which it cannot use.
@@ -298,13 +351,7 @@ impl<'src> Globals<'_, 'src> {
         }
         body.push(TypedStmt::Return(Some(typed)));
         let value = self.run(checker.locals, body, ty, "this block")?;
-        Ok(match (ty.base, &value) {
-            // By now, the length is known in any case.
-            (Base::Soa { element, .. }, Value::Soa { len, .. }) => {
-                (Ty::value(Base::Soa { element, len: Some(*len as u64) }), value)
-            }
-            _ => (ty, value),
-        })
+        Ok((known_length(ty, &value), value))
     }
 
     fn run(&self, locals: Vec<Local<'src>>, body: Vec<TypedStmt>, ret: Ty, what: &str) -> Result<Value> {
@@ -356,7 +403,7 @@ impl<'src> Globals<'_, 'src> {
             let mut params = Vec::new();
             for p in &f.params {
                 let ty = self.resolve(&p.ty)?;
-                if matches!(ty, Ty { base: Base::Soa { .. }, by: By::Value }) {
+                if ty.is_soa() {
                     return err(p.ty.span, "a `soa` parameter must be borrowed; use `&soa[...]` or `&mut soa[...]`");
                 }
                 if f.external {
@@ -365,11 +412,15 @@ impl<'src> Globals<'_, 'src> {
                 params.push(ty);
             }
             let ret = match &f.ret {
+                Some(ty @ Type { kind: TypeKind::Soa { grows: true, .. }, .. }) if !f.external => self.resolve(ty)?,
                 // How a lookup table gets from its `comptime fn` into a `comptime let`.
                 Some(ty @ Type { kind: TypeKind::Soa { len, .. }, .. }) if f.comptime => match len {
                     Some(_) => self.resolve(ty)?,
                     None => return err(ty.span, "a `soa` return value needs a length, as in `soa[T; 100]`"),
                 },
+                Some(ty @ Type { kind: TypeKind::Soa { .. }, .. }) if !f.external => {
+                    return err(ty.span, "a function can only return a `soa` that grows, as in `soa[T; ..]`");
+                }
                 Some(ty) => self.plain_type(ty, "a return value")?,
                 None => Ty::value(Base::Nothing),
             };
@@ -389,6 +440,9 @@ impl<'src> Globals<'_, 'src> {
     /// Whether C has something like this for a parameter: a number, a text or the address of something.
     fn c_type(&self, ty: Ty, span: Span) -> Result<()> {
         match ty.base {
+            Base::Soa { grows: true, .. } => {
+                err(span, "C cannot make a `soa` longer; use `&mut soa[...]` without `; ..`")
+            }
             Base::Soa { element, .. } if self.structs[element].fields.len() != 1 => {
                 let name = self.structs[element].name;
                 let why = "each field has a column of its own, and C expects a single one";
@@ -422,9 +476,12 @@ impl<'src> Globals<'_, 'src> {
             TypeKind::Str => Base::Str,
             TypeKind::Struct(name) => match self.struct_ids.get(name) {
                 Some(&id) => Base::Struct(id),
-                None => return err(ty.span, format!("unknown type `{name}`")),
+                None => match self.enum_ids.get(name) {
+                    Some(&id) => Base::Enum(id),
+                    None => return err(ty.span, format!("unknown type `{name}`")),
+                },
             },
-            TypeKind::Soa { element, len } => return self.soa(element, len.as_deref()),
+            TypeKind::Soa { element, len, grows } => return self.soa(element, len.as_deref(), *grows),
             TypeKind::Ref { mutable, target } => {
                 let target_ty = self.resolve(target)?;
                 if target_ty.by != By::Value {
@@ -433,20 +490,50 @@ impl<'src> Globals<'_, 'src> {
                 if target_ty == Ty::STR && !mutable {
                     return err(ty.span, "write `str` without the `&`: it only points to its text already");
                 }
-                return Ok(Ty { base: target_ty.base, by: if *mutable { By::Mut } else { By::Shared } });
+                return Ok(borrowed(target_ty.base, *mutable));
             }
         }))
     }
 
-    fn soa(&self, element: &Type<'src>, len: Option<&Expr<'src>>) -> Result<Ty> {
-        let ty = self.resolve(element)?;
-        let Ty { base: Base::Struct(id), by: By::Value } = ty else {
-            return err(element.span, format!("a `soa` holds structs, and {} is not one", self.show(ty)));
+    /// What a `soa` of this type has as its element.
+    fn element(&self, ty: Ty, span: Span) -> Result<StructId> {
+        let first = self.program.structs.len();
+        let id = match ty {
+            Ty { base: Base::Struct(id), by: By::Value } => id,
+            Ty { base: Base::Enum(id), by: By::Value } => return Ok(first + PLAIN.len() + id),
+            _ => match PLAIN.iter().position(|(_, base)| Ty::value(*base) == ty) {
+                Some(i) => return Ok(first + i),
+                None => {
+                    let ty = self.show(ty);
+                    return err(span, format!("a `soa` holds numbers, `bool`s, enums or structs of those, not {ty}"));
+                }
+            },
         };
         if let Some(f) = self.structs[id].fields.iter().find(|f| !f.ty.is_scalar()) {
             let (name, field, ty) = (self.structs[id].name, f.name, self.show(f.ty));
-            return err(element.span, format!("a `soa` struct needs scalar fields, but `{name}.{field}` is {ty}"));
+            return err(span, format!("a `soa` struct needs scalar fields, but `{name}.{field}` is {ty}"));
         }
+        Ok(id)
+    }
+
+    /// The type of an element, given what `element` returned for it.
+    fn element_type(&self, id: StructId) -> Ty {
+        if id < self.program.structs.len() { Ty::value(Base::Struct(id)) } else { self.structs[id].fields[0].ty }
+    }
+
+    /// A `soa` of bytes, which is what text is.
+    fn bytes(&self, grows: bool) -> Base {
+        Base::Soa { element: self.program.structs.len(), len: None, grows }
+    }
+
+    /// Whether this is a borrowed `soa` of `u8`s, or of structs with nothing else.
+    fn is_bytes(&self, ty: Ty) -> bool {
+        let Ty { base: Base::Soa { element, .. }, by: By::Shared | By::Mut } = ty else { return false };
+        matches!(self.structs[element].fields[..], [FieldDef { ty: Ty::U8, .. }])
+    }
+
+    fn soa(&self, element: &Type<'src>, len: Option<&Expr<'src>>, grows: bool) -> Result<Ty> {
+        let id = self.element(self.resolve(element)?, element.span)?;
         let len = match len {
             None => None,
             Some(e) => match self.length(e)? {
@@ -455,7 +542,7 @@ impl<'src> Globals<'_, 'src> {
                 n => return err(e.span, format!("the length of a `soa` must be from 1 to 2^48, not {n}")),
             },
         };
-        Ok(Ty::value(Base::Soa { element: id, len }))
+        Ok(Ty::value(Base::Soa { element: id, len, grows }))
     }
 
     /// Arithmetic here is exact, not limited to the size of an integer type.
@@ -493,10 +580,17 @@ impl<'src> Globals<'_, 'src> {
         value.map_or_else(|| err(e.span, "this constant cannot be computed"), Ok)
     }
 
-    /// The only implicit conversions: `&mut T` to `&T`, and a borrowed `soa[T; N]` to `soa[T]`.
+    /// The only implicit conversions: `&mut T` to `&T`, a borrowed `soa[T; N]` or `soa[T; ..]` to `soa[T]`, and a `str` to
+    /// its bytes.
     fn convert(&self, e: TypedExpr, want: Ty) -> Result<TypedExpr> {
+        if e.ty == Ty::STR && want == borrowed(self.bytes(false), false) {
+            let span = e.span;
+            return Ok(TypedExpr { kind: TypedExprKind::Builtin(Builtin::Bytes, vec![e]), ty: want, span });
+        }
         let same_base = match (e.ty.base, want.base) {
-            (Base::Soa { element: a, .. }, Base::Soa { element: b, len: None }) => a == b,
+            (Base::Soa { element: a, grows, .. }, Base::Soa { element: b, len: None, grows: wanted }) => {
+                a == b && (grows == wanted || grows && want.by != By::Value)
+            }
             (a, b) => a == b,
         };
         if same_base && (e.ty.by == want.by || (e.ty.by, want.by) == (By::Mut, By::Shared)) {
@@ -525,8 +619,10 @@ impl<'src> Globals<'_, 'src> {
             Base::Bool => "bool".into(),
             Base::Str => "str".into(),
             Base::Struct(id) => self.structs[id].name.to_string(),
-            Base::Soa { element, len: None } => format!("soa[{}]", self.structs[element].name),
-            Base::Soa { element, len: Some(n) } => format!("soa[{}; {n}]", self.structs[element].name),
+            Base::Enum(id) => self.program.enums[id].name.text.to_string(),
+            Base::Soa { element, grows: true, .. } => format!("soa[{}; ..]", self.structs[element].name),
+            Base::Soa { element, len: None, .. } => format!("soa[{}]", self.structs[element].name),
+            Base::Soa { element, len: Some(n), .. } => format!("soa[{}; {n}]", self.structs[element].name),
         };
         let by = match ty.by {
             By::Value => "",
@@ -535,6 +631,32 @@ impl<'src> Globals<'_, 'src> {
         };
         format!("`{by}{base}`")
     }
+}
+
+/// The type of `&` or `&mut` something. Only `&mut` can make a `soa` longer.
+fn borrowed(mut base: Base, mutable: bool) -> Ty {
+    if let Base::Soa { grows, .. } = &mut base {
+        *grows &= mutable;
+    }
+    Ty { base, by: if mutable { By::Mut } else { By::Shared } }
+}
+
+/// The type of something worked out at compile time. By then, the length of a `soa` is known in any case.
+fn known_length(ty: Ty, value: &Value) -> Ty {
+    match (ty.base, value) {
+        (Base::Soa { element, .. }, Value::Soa { len, .. }) => {
+            Ty::value(Base::Soa { element, len: Some(*len as u64), grows: false })
+        }
+        _ => ty,
+    }
+}
+
+/// Where the result of a call goes, for functions that return a `soa`.
+#[derive(Clone, Copy, PartialEq)]
+enum Stored {
+    Nowhere,
+    Let,
+    Constant,
 }
 
 const PRINT_TO: &str = "print_to";
@@ -677,6 +799,9 @@ struct Facts {
     /// Has something that graphics cards cannot do, apart from `str`.
     needs_cpu: bool,
     uses_str: bool,
+    starts_gpu: bool,
+    /// Calls that hand over a part of a `soa`.
+    part_calls: Vec<(FunctionId, Span)>,
     /// Has math or conversions that vector code does in another way.
     uses_math: bool,
     calls: Vec<FunctionId>,
@@ -698,6 +823,10 @@ struct Checker<'g, 'p, 'src> {
     lanes: Vec<Lanes>,
     /// Variables that start out as an index in the row of a pass, and the length of that row.
     in_row: HashMap<LocalId, TypedExpr>,
+    /// Variables that borrow a part of a `soa`.
+    parts: BTreeSet<LocalId>,
+    /// What has to run before the statement being checked.
+    before: Vec<TypedStmt>,
     facts: Facts,
     failed: bool,
 }
@@ -714,6 +843,8 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
             loop_depth: 0,
             lanes: Vec::new(),
             in_row: HashMap::new(),
+            parts: BTreeSet::new(),
+            before: Vec::new(),
             facts: Facts::default(),
             failed: false,
         }
@@ -770,6 +901,18 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
 
     /// Fails if a borrow that is still active forbids this access. `place` is what is read, if that is not everything.
     fn access(&mut self, owner: LocalId, how: Access, place: Option<&Place>, span: Span) -> Result<()> {
+        self.require_free(owner, how, span)?;
+        if !matches!(how, Access::Change | Access::BorrowMut) && self.locals[owner].constant.is_none() {
+            let index = place.and_then(plain_index);
+            let row = place.and_then(element_index).and_then(|index| self.row_length(index));
+            for lanes in &mut self.lanes {
+                lanes.reads.push(Read { local: owner, span, index, row: row.clone() });
+            }
+        }
+        Ok(())
+    }
+
+    fn require_free(&self, owner: LocalId, how: Access, span: Span) -> Result<()> {
         let exclusive = matches!(how, Access::Change | Access::BorrowMut);
         if let Some(loan) = self.loans.iter().find(|l| l.owner == owner && (exclusive || l.mutable)) {
             let name = self.locals[owner].name;
@@ -782,13 +925,6 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
             let state = if loan.mutable { "mutably borrowed" } else { "borrowed" };
             let by = loan.holder.map_or("earlier in this call".into(), |h| format!("by `{h}`"));
             return err(span, format!("cannot {what}: it is already {state} {by}"));
-        }
-        if !exclusive && self.locals[owner].constant.is_none() {
-            let index = place.and_then(plain_index);
-            let row = place.and_then(element_index).and_then(|index| self.row_length(index));
-            for lanes in &mut self.lanes {
-                lanes.reads.push(Read { local: owner, span, index, row: row.clone() });
-            }
         }
         Ok(())
     }
@@ -817,6 +953,9 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
     }
 
     fn borrow(&mut self, e: &Expr<'src>, mutable: bool, span: Span) -> Result<TypedExpr> {
+        if let ExprKind::Slice(soa, ends) = &e.kind {
+            return self.slice(soa, ends, mutable, span);
+        }
         if !is_place(e) {
             return err(e.span, "only a variable or a field can be borrowed");
         }
@@ -830,8 +969,95 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
             self.require_unshared(&target, span, "")?;
         }
         self.lend(&target, mutable, None, span)?;
-        let ty = Ty { base: target.place.ty.base, by: if mutable { By::Mut } else { By::Shared } };
+        let ty = borrowed(target.place.ty.base, mutable);
         Ok(TypedExpr { kind: TypedExprKind::Borrow(target.place), ty, span })
+    }
+
+    fn is_part(&self, e: &TypedExpr) -> bool {
+        match &e.kind {
+            TypedExprKind::Builtin(builtin, _) => *builtin == Builtin::Slice,
+            TypedExprKind::Borrow(place) => self.parts.contains(&place.root),
+            _ => false,
+        }
+    }
+
+    /// `&soa[start..end]`. That the part exists is checked by the program.
+    fn slice(
+        &mut self,
+        soa: &Expr<'src>,
+        [start, end]: &[Option<Box<Expr<'src>>>; 2],
+        mutable: bool,
+        span: Span,
+    ) -> Result<TypedExpr> {
+        if self.in_simd() || self.comptime {
+            let place = if self.comptime { "at compile time" } else { "inside a `simd for`" };
+            return err(span, format!("a part of a `soa` cannot be borrowed {place}"));
+        }
+        let start = match start {
+            Some(start) => self.expr_of(start, Ty::USIZE)?,
+            None => TypedExpr { kind: TypedExprKind::Int(0), ty: Ty::USIZE, span },
+        };
+        let end = end.as_ref().map(|end| self.expr_of(end, Ty::USIZE)).transpose()?;
+        let whole = match self.text(soa)? {
+            Some(text) if !mutable => self.globals.convert(text, borrowed(self.globals.bytes(false), false))?,
+            Some(_) => return err(span, "the text of a `str` never changes, so it can only be borrowed with `&`"),
+            None => self.borrow(soa, mutable, span)?,
+        };
+        let Base::Soa { element, .. } = whole.ty.base else {
+            let ty = self.globals.show(whole.ty);
+            return err(soa.span, format!("only a `soa` or a `str` has parts, not {ty}"));
+        };
+        self.facts.not_vectorizable = true;
+        let ty = borrowed(Base::Soa { element, len: None, grows: false }, mutable);
+        let args = [whole, start].into_iter().chain(end).collect();
+        Ok(TypedExpr { kind: TypedExprKind::Builtin(Builtin::Slice, args), ty, span })
+    }
+
+    /// The value of `e` if it is a `str`.
+    fn text(&mut self, e: &Expr<'src>) -> Result<Option<TypedExpr>> {
+        // No `soa` holds a `str`, so there is no need to look behind an index.
+        fn has_index(e: &Expr) -> bool {
+            match &e.kind {
+                ExprKind::Index(..) => true,
+                ExprKind::Field(x, _) | ExprKind::Unary(UnaryOp::Deref, x) => has_index(x),
+                _ => false,
+            }
+        }
+        let fits = match &e.kind {
+            ExprKind::StringLiteral(_) | ExprKind::Call(..) => true,
+            _ if is_place(e) && !has_index(e) && self.variant(e)?.is_none() => {
+                let mut target = self.place(e)?;
+                target.deref();
+                target.place.ty == Ty::STR
+            }
+            _ => false,
+        };
+        if !fits {
+            return Ok(None);
+        }
+        let mut text = self.expr(e, None)?;
+        // `s` is a `&mut str`.
+        if let (TypedExprKind::Borrow(place), Base::Str) = (&text.kind, text.ty.base) {
+            text = TypedExpr { kind: TypedExprKind::Load(place.clone()), ty: Ty::STR, span: text.span };
+        }
+        Ok((text.ty == Ty::STR).then_some(text))
+    }
+
+    /// `Kind.First`, for an `enum Kind`, unless there is a variable of that name.
+    fn variant(&self, e: &Expr<'src>) -> Result<Option<TypedExpr>> {
+        let ExprKind::Field(base, name) = &e.kind else { return Ok(None) };
+        let ExprKind::Var(of) = base.kind else { return Ok(None) };
+        let Some(&id) = self.globals.enum_ids.get(of).filter(|_| !self.is_variable(of)) else { return Ok(None) };
+        let variants = &self.globals.program.enums[id].variants;
+        let Some(n) = variants.iter().position(|variant| variant.text == name.text) else {
+            return err(name.span, format!("enum `{of}` has no variant `{}`", name.text));
+        };
+        let kind = TypedExprKind::Int(n as i128);
+        Ok(Some(TypedExpr { kind, ty: Ty::value(Base::Enum(id)), span: e.span }))
+    }
+
+    fn is_variable(&self, name: &str) -> bool {
+        self.scope.iter().any(|(n, _)| *n == name) || self.globals.constant_ids.contains_key(name)
     }
 
     // ---- Statements ----
@@ -857,6 +1083,7 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
                     self.scope.push((name.text, Binding::Broken));
                 }
             }
+            body.append(&mut self.before);
             body.extend(self.globals.report(checked));
         }
         body
@@ -905,6 +1132,7 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
             StmtKind::Let { mutable, name, ty, value } => return self.let_stmt(*mutable, *name, ty.as_ref(), value),
             StmtKind::Assign { target, op, value } => self.assign(target, *op, value)?,
             StmtKind::Expr(e) => TypedStmt::Expr(self.expr(e, None)?),
+            StmtKind::Match(value, arms) => self.match_stmt(value, arms)?,
             StmtKind::Return(value) => {
                 let Some(ret) = self.ret else {
                     return err(s.span, "a `comptime` block has no `return`; end it with its value instead");
@@ -948,7 +1176,7 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
         let ExprKind::Var(_) = e.kind else { return Ok(None) };
         let target = self.place(e)?;
         let ty = target.place.ty;
-        if ty.by != By::Value || !matches!(ty.base, Base::Soa { .. }) {
+        if !ty.is_soa() {
             return Ok(None);
         }
         self.access(target.owner, Access::Use, None, e.span)?;
@@ -956,11 +1184,14 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
     }
 
     fn return_value(&mut self, e: &Expr<'src>, ret: Ty) -> Result<TypedExpr> {
-        // Only a `comptime fn` can have such a return type.
         if !matches!(ret.base, Base::Soa { .. }) {
             return self.expr_of(e, ret);
         }
-        match self.whole_soa(e)? {
+        let soa = match &e.kind {
+            ExprKind::Call(..) => self.new_soa(e)?,
+            _ => self.whole_soa(e)?,
+        };
+        match soa {
             Some(soa) => self.globals.convert(soa, ret),
             None => err(e.span, "return a `soa` by naming the local variable that holds it"),
         }
@@ -983,26 +1214,19 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
     ) -> Result<TypedStmt> {
         let loans = self.loans.len();
         let declared = ty.map(|ty| self.globals.resolve(ty)).transpose()?;
-        if let (Some(ty), Some(Ty { base: Base::Soa { len: None, .. }, by: By::Value })) = (ty, declared) {
-            return err(ty.span, "a `soa` variable needs a length, as in `soa[T; 100]`");
+        if let (Some(ty), Some(Ty { base: Base::Soa { len: None, grows: false, .. }, by: By::Value })) = (ty, declared)
+        {
+            return err(ty.span, "a `soa` variable needs a length, as in `soa[T; 100]`, or `soa[T; ..]` if it grows");
         }
-        let mut typed = if let ExprKind::Soa { element, len } = &value.kind {
-            if self.in_simd() {
-                return err(value.span, "a `soa` cannot be created inside a `simd for`");
-            }
-            self.facts.not_vectorizable = true;
-            let (len, ty) = if self.is_from_run_time(len) {
-                if self.in_gpu() {
-                    return err(len.span, "inside a `gpu for`, the length of a `soa` must be a constant");
-                }
-                self.facts.needs_cpu = true;
-                (Some(Box::new(self.expr_of(len, Ty::USIZE)?)), self.globals.soa(element, None)?)
-            } else {
-                (None, self.globals.soa(element, Some(len))?)
-            };
-            TypedExpr { kind: TypedExprKind::Soa(len), ty, span: value.span }
-        } else {
-            self.expr(value, declared)?
+        if let ExprKind::List(items) = &value.kind {
+            let (mut stmts, ..) = self.list(mutable, name.text, declared, items, value.span)?;
+            let last = stmts.pop().expect("a list is never empty");
+            self.before = stmts;
+            return Ok(last);
+        }
+        let mut typed = match self.new_soa(value)? {
+            Some(soa) => soa,
+            None => self.expr(value, declared)?,
         };
         if let Some(declared) = declared {
             typed = self.globals.convert(typed, declared)?;
@@ -1017,9 +1241,263 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
             loan.holder = Some(name.text);
         }
         let row = self.row_length(&typed);
+        let part = self.is_part(&typed);
         let local = self.declare(name.text, typed.ty, mutable);
+        self.parts.extend(part.then_some(local));
         self.in_row.extend(row.map(|length| (local, length)));
         Ok(TypedStmt::Let { local, value: typed })
+    }
+
+    /// The few expressions that make a `soa`, which only a `let` can store.
+    fn new_soa(&mut self, e: &Expr<'src>) -> Result<Option<TypedExpr>> {
+        let (len, ty) = match &e.kind {
+            ExprKind::Soa { .. } if self.in_simd() => {
+                return err(e.span, "a `soa` cannot be created inside a `simd for`");
+            }
+            ExprKind::Soa { element, len: None } if self.in_gpu() => {
+                return err(element.span, "inside a `gpu for`, the length of a `soa` must be a constant");
+            }
+            ExprKind::Soa { element, len: None } => {
+                self.facts.needs_cpu = true;
+                (None, self.globals.soa(element, None, true)?)
+            }
+            ExprKind::Soa { element, len: Some(len) } if self.is_from_run_time(len) => {
+                if self.in_gpu() {
+                    return err(len.span, "inside a `gpu for`, the length of a `soa` must be a constant");
+                }
+                self.facts.needs_cpu = true;
+                (Some(Box::new(self.expr_of(len, Ty::USIZE)?)), self.globals.soa(element, None, false)?)
+            }
+            ExprKind::Soa { element, len } => (None, self.globals.soa(element, len.as_deref(), false)?),
+            ExprKind::Call(name, args) => {
+                if let Some(&id) = self.globals.function_ids.get(name.text) {
+                    let makes_soa = self.globals.signature(id)?.ret.is_soa();
+                    return makes_soa.then(|| self.call(*name, args, e.span, Stored::Let)).transpose();
+                }
+                return Ok(match Builtin::from_name(name.text) {
+                    Some((Builtin::ReadFile, count)) => {
+                        Some(self.builtin(Builtin::ReadFile, count, *name, args, e.span)?)
+                    }
+                    _ => None,
+                });
+            }
+            _ => return Ok(None),
+        };
+        self.facts.not_vectorizable = true;
+        Ok(Some(TypedExpr { kind: TypedExprKind::Soa(len), ty, span: e.span }))
+    }
+
+    /// `let name = [1, 2, 3];`. Makes the `soa` first, and then stores each item.
+    fn list(
+        &mut self,
+        mutable: bool,
+        name: &'src str,
+        declared: Option<Ty>,
+        items: &[Expr<'src>],
+        span: Span,
+    ) -> Result<(Vec<TypedStmt>, LocalId, Ty)> {
+        if self.in_simd() {
+            return err(span, "a `soa` cannot be created inside a `simd for`");
+        }
+        if items.is_empty() {
+            return err(span, "an empty list says nothing about its type; use `soa[T; ..]`");
+        }
+        self.facts.not_vectorizable = true;
+        let want = match declared {
+            Some(Ty { base: Base::Soa { element, .. }, .. }) => Some(self.globals.element_type(element)),
+            _ => None,
+        };
+        let (values, want) = self.same_type(&items.iter().collect::<Vec<_>>(), want, None)?;
+        let element = self.globals.element(want, items[0].span)?;
+        let grows = matches!(declared, Some(Ty { base: Base::Soa { grows: true, .. }, .. }));
+        if grows && self.in_gpu() {
+            return err(span, "inside a `gpu for`, the length of a `soa` must be a constant");
+        }
+        self.facts.needs_cpu |= grows;
+        let len = (!grows).then_some(values.len() as u64);
+        let ty = Ty::value(Base::Soa { element, len, grows });
+        let soa = TypedExpr { kind: TypedExprKind::Soa(None), ty, span };
+        let soa = if let Some(declared) = declared { self.globals.convert(soa, declared)? } else { soa };
+        let local = self.declare(name, ty, mutable);
+        let whole = Place { root: local, path: Vec::new(), ty };
+        let mut stmts = vec![TypedStmt::Let { local, value: soa }];
+        for (i, value) in values.into_iter().enumerate() {
+            let span = value.span;
+            stmts.push(if grows {
+                let list = TypedExpr { kind: TypedExprKind::Borrow(whole.clone()), ty: borrowed(ty.base, true), span };
+                let push = TypedExprKind::Builtin(Builtin::Push, vec![list, value]);
+                TypedStmt::Expr(TypedExpr { kind: push, ty: Ty::value(Base::Nothing), span })
+            } else {
+                let index = TypedExpr { kind: TypedExprKind::Int(i as i128), ty: Ty::USIZE, span };
+                let target = self.element(whole.clone(), index, local, Lock::Open).place;
+                TypedStmt::Assign { target, op: None, value, reduction: false }
+            });
+        }
+        Ok((stmts, local, ty))
+    }
+
+    /// Checks values that must all have one type: `want`, or else that of the first one that is not just a literal.
+    fn same_type(&mut self, all: &[&Expr<'src>], want: Option<Ty>, hint: Option<Ty>) -> Result<(Vec<TypedExpr>, Ty)> {
+        let first = all.iter().position(|e| !is_literal(e)).unwrap_or(0);
+        let typed = self.expr(all[first], want.or(hint))?;
+        let ty = want.unwrap_or(typed.ty);
+        let mut values = Vec::new();
+        for (i, e) in all.iter().enumerate().filter(|(i, _)| *i != first) {
+            values.push((i, self.expr_of(e, ty)?));
+        }
+        values.insert(first, (first, self.globals.convert(typed, ty)?));
+        Ok((values.into_iter().map(|(_, value)| value).collect(), ty))
+    }
+
+    /// Looks at the value once, and then goes through the cases with one `if` after the other. LLVM makes a jump table of
+    /// that where it helps.
+    fn match_stmt(&mut self, value: &Expr<'src>, arms: &[Arm<'src, Block<'src>>]) -> Result<TypedStmt> {
+        let loans = self.loans.len();
+        let value = self.view(value)?;
+        // Once an arm runs, nothing looks at the value anymore.
+        self.loans.truncate(loans);
+        let span = value.span;
+        let cases = self.cases(value.ty, arms, span)?;
+        let (local, load) = self.matched(&value);
+        let bodies: Vec<_> = arms.iter().map(|arm| self.block(&arm.then)).collect();
+        // Only now: the blocks would have taken it.
+        self.before.push(TypedStmt::Let { local, value });
+        let mut rest = Vec::new();
+        for (case, body) in cases.into_iter().zip(bodies).rev() {
+            rest = match case {
+                Some(case) => vec![TypedStmt::If { cond: is_one_of(&load, case), then: body, otherwise: rest }],
+                None => body,
+            };
+        }
+        if let (1, Some(TypedStmt::If { .. })) = (rest.len(), rest.last()) {
+            return Ok(rest.remove(0));
+        }
+        let always = TypedExpr { kind: TypedExprKind::Bool(true), ty: Ty::BOOL, span };
+        Ok(TypedStmt::If { cond: always, then: rest, otherwise: Vec::new() })
+    }
+
+    fn match_value(
+        &mut self,
+        value: &Expr<'src>,
+        arms: &[Arm<'src, Expr<'src>>],
+        hint: Option<Ty>,
+        span: Span,
+    ) -> Result<TypedExpr> {
+        let loans = self.loans.len();
+        let value = self.view(value)?;
+        self.loans.truncate(loans);
+        let cases = self.cases(value.ty, arms, value.span)?;
+        let (local, load) = self.matched(&value);
+        let (results, ty) = self.same_type(&arms.iter().map(|arm| &arm.then).collect::<Vec<_>>(), None, hint)?;
+        self.loans.truncate(loans);
+        if ty.by != By::Value || ty.base == Base::Nothing {
+            let ty = self.globals.show(ty);
+            return err(span, format!("a `match` cannot give {ty}, only numbers, `bool`s, `str`s, enums and structs"));
+        }
+        let mut all: Option<TypedExpr> = None;
+        for (case, then) in cases.into_iter().zip(results).rev() {
+            all = Some(match (case, all) {
+                (Some(case), Some(rest)) => {
+                    let kind = TypedExprKind::If(Box::new([is_one_of(&load, case), then, rest]));
+                    TypedExpr { kind, ty, span }
+                }
+                _ => then,
+            });
+        }
+        let all = all.expect("`cases` makes sure that there is one");
+        Ok(TypedExpr { kind: TypedExprKind::With(local, Box::new([value, all])), ty, span })
+    }
+
+    /// A variable for the value that a `match` looks at, and how to read it.
+    fn matched(&mut self, value: &TypedExpr) -> (LocalId, TypedExpr) {
+        let TypedExpr { ty, span, .. } = *value;
+        let root = self.new_local("match", ty, false);
+        let kind = match ty.by {
+            By::Value => TypedExprKind::Load(Place { root, path: Vec::new(), ty }),
+            _ => TypedExprKind::Borrow(Place { root, path: vec![Step::Deref], ty: Ty::value(ty.base) }),
+        };
+        (root, TypedExpr { kind, ty, span })
+    }
+
+    /// The first and last value of everything that each case stands for. `None` is for whatever is left, which is always the
+    /// last case, and the only one that can be.
+    fn cases<T>(&mut self, ty: Ty, arms: &[Arm<'src, T>], span: Span) -> Result<Vec<Option<Vec<[TypedExpr; 2]>>>> {
+        let count: Option<i128> = match ty.base {
+            _ if ty.is_int() => Some(1 << ty.bits()),
+            Base::Enum(id) if ty.is_enum() => Some(self.globals.program.enums[id].variants.len() as i128),
+            _ if ty == Ty::BOOL => Some(2),
+            _ if ty == Ty::STR || self.globals.is_bytes(ty) => None,
+            _ => {
+                let ty = self.globals.show(ty);
+                return err(span, format!("`match` works on integers, `bool`s, enums and text, not {ty}"));
+            }
+        };
+        let want = if self.globals.is_bytes(ty) { Ty::STR } else { ty };
+        if want != ty {
+            self.compares_text(span)?;
+        }
+        let (mut numbers, mut texts) = (Vec::<[i128; 2]>::new(), Vec::new());
+        let mut cases = Vec::new();
+        for (i, arm) in arms.iter().enumerate() {
+            let mut case = Some(Vec::new());
+            for pattern in &arm.patterns {
+                let ends = match pattern {
+                    Pattern::Any if i + 1 < arms.len() => {
+                        return err(arm.span, "`_` stands for everything else, so it must be the last case");
+                    }
+                    Pattern::Any => {
+                        case = None;
+                        break;
+                    }
+                    Pattern::Value(e) => {
+                        let value = self.expr_of(e, want)?;
+                        [value.clone(), value]
+                    }
+                    Pattern::Range(first, last) if ty.is_int() => [self.expr_of(first, ty)?, self.expr_of(last, ty)?],
+                    Pattern::Range(..) => return err(arm.span, "only integers have ranges"),
+                };
+                let number = |e: &TypedExpr| match e.kind {
+                    TypedExprKind::Int(n) => Ok(n),
+                    TypedExprKind::Bool(b) => Ok(b as i128),
+                    _ => err(e.span, "a case of a `match` must be a constant"),
+                };
+                let again = if let TypedExprKind::Str(text) = &ends[0].kind {
+                    texts.push(text.clone());
+                    texts[..texts.len() - 1].contains(text)
+                } else {
+                    let [first, last] = [number(&ends[0])?, number(&ends[1])?];
+                    if first > last {
+                        return err(arm.span, "this range is empty: it ends before it starts");
+                    }
+                    numbers.push([first, last]);
+                    numbers[..numbers.len() - 1].iter().any(|&[a, b]| first <= b && a <= last)
+                };
+                if again {
+                    return err(arm.span, "an earlier case covers this already");
+                }
+                let [first, last] = ends;
+                let ends = [self.globals.convert(first, ty)?, self.globals.convert(last, ty)?];
+                case.as_mut().expect("`_` ends the loop").push(ends);
+            }
+            cases.push(case);
+        }
+        if let Some(last @ Some(_)) = cases.last_mut()
+            && count == Some(numbers.iter().map(|[first, last]| last - first + 1).sum())
+        {
+            *last = None;
+        }
+        if cases.last().is_none_or(|last| last.is_some()) {
+            let missing = match ty.base {
+                Base::Enum(id) => {
+                    let missing = (0..).find(|n| !numbers.contains(&[*n, *n])).expect("fewer than there are numbers");
+                    let Enum { name, variants } = &self.globals.program.enums[id];
+                    format!("`{}.{}`", name.text, variants[missing as usize].text)
+                }
+                _ => "every value".into(),
+            };
+            return err(span, format!("this `match` does not handle {missing}; add `_ => ...` for everything else"));
+        }
+        Ok(cases)
     }
 
     /// Whether the length of a `soa` uses something that only exists while the program runs.
@@ -1031,11 +1509,13 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
                 found.is_some_and(|(_, binding)| !matches!(binding, Binding::Runtime))
             }
             ExprKind::Unary(_, x) | ExprKind::Cast(x, _) | ExprKind::Field(x, _) => of(x),
+            ExprKind::Match(x, arms) => of(x) || arms.iter().any(|arm| of(&arm.then)),
             ExprKind::Binary(_, l, r) | ExprKind::Index(l, r) => of(l) || of(r),
             ExprKind::If(parts) => parts.iter().any(of),
             ExprKind::Call(name, args) => {
                 let function = self.globals.function_ids.get(name.text).map(|&id| &self.globals.program.functions[id]);
-                args.iter().any(of) || function.is_some_and(|f| !f.comptime)
+                let builtin = function.is_none() && Builtin::from_name(name.text).is_some();
+                args.iter().any(of) || builtin || function.is_some_and(|f| !f.comptime)
             }
             _ => false,
         }
@@ -1127,7 +1607,12 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
         iter: &Iter<'src>,
         body: &Block<'src>,
     ) -> Result<TypedStmt> {
+        self.facts.starts_gpu |= gpu;
         let scope = self.scope.len();
+        let view = match iter {
+            Iter::Elements(e) => self.loop_view(e, var)?,
+            Iter::Range(..) => None,
+        };
         let first_local = self.locals.len();
         let (index, start, end) = match iter {
             Iter::Range(start, end) => {
@@ -1150,10 +1635,14 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
                     ExprKind::Unary(UnaryOp::RefMut, x) => (&**x, Some(true)),
                     _ => (e, None),
                 };
-                if !is_place(source) {
-                    return err(e.span, "`for` needs a range or a `soa` variable");
-                }
-                let mut target = self.place(source)?;
+                let mut target = match &view {
+                    Some((root, value)) => {
+                        let lock = if value.ty.by == By::Mut { Lock::Open } else { Lock::SharedBorrow };
+                        Target { place: Place { root: *root, path: Vec::new(), ty: value.ty }, owner: *root, lock }
+                    }
+                    None if !is_place(source) => return err(e.span, "`for` needs a range or a `soa` variable"),
+                    None => self.place(source)?,
+                };
                 target.deref();
                 let Base::Soa { .. } = target.place.ty.base else {
                     let ty = self.globals.show(target.place.ty);
@@ -1199,6 +1688,8 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
         }
         let body = self.loop_body(body);
         self.scope.truncate(scope);
+        // Only now: the body would have taken it.
+        self.before.extend(view.map(|(local, value)| TypedStmt::Let { local, value }));
         if !(parallel || simd) {
             let (reductions, parallel, rows) = (Vec::new(), None, Vec::new());
             return Ok(TypedStmt::For {
@@ -1216,6 +1707,10 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
         }
 
         let lanes = self.lanes.pop().expect("pushed above");
+        if let Some(&part) = lanes.captures.iter().find(|local| gpu && self.parts.contains(local)) {
+            let name = self.locals[part].name;
+            return err(var.span, format!("this loop uses `{name}`, but it is a `gpu for`, {NO_PARTS_ON_GPU}"));
+        }
         let (which, each) = lanes.names();
         if let Some(read) = lanes.reads.iter().find(|read| lanes.reductions.iter().any(|r| r.local == read.local)) {
             let name = self.locals[read.local].name;
@@ -1243,6 +1738,30 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
         let rows = lanes.writes.into_iter().filter_map(|(soa, row)| Some((soa, row?))).collect();
         let reductions = lanes.reductions;
         Ok(TypedStmt::For { index, start, end, body, simd, reductions, parallel, rows, gpu, vector: false })
+    }
+
+    /// What `for c in text` and `for x in &xs[1..]` go through, and a variable for it. `None` for anything that is stored
+    /// already.
+    fn loop_view(&mut self, e: &Expr<'src>, var: Name<'src>) -> Result<Option<(LocalId, TypedExpr)>> {
+        let (source, mutable) = match &e.kind {
+            ExprKind::Unary(op @ (UnaryOp::Ref | UnaryOp::RefMut), x) => (&**x, *op == UnaryOp::RefMut),
+            _ => (e, false),
+        };
+        let loans = self.loans.len();
+        let value = if let ExprKind::Slice(..) = source.kind {
+            self.borrow(source, mutable, e.span)?
+        } else if let Some(text) = self.text(source)? {
+            self.globals.convert(text, borrowed(self.globals.bytes(false), mutable))?
+        } else {
+            return Ok(None);
+        };
+        for loan in &mut self.loans[loans..] {
+            loan.holder = Some(var.text);
+        }
+        let part = self.is_part(&value);
+        let local = self.new_local(var.text, value.ty, false);
+        self.parts.extend(part.then_some(local));
+        Ok(Some((local, value)))
     }
 
     /// How long a row is, if this looks like an index in the row that belongs to a pass of the `parallel for`: `i * length`,
@@ -1327,7 +1846,7 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
                         self.capture(index);
                         let load = TypedExprKind::Load(Place { root: index, path: Vec::new(), ty: Ty::USIZE });
                         let lock = if mutable { Lock::Open } else { Lock::SharedBorrow };
-                        element(soa, TypedExpr { kind: load, ty: Ty::USIZE, span: e.span }, index, lock)
+                        self.element(soa, TypedExpr { kind: load, ty: Ty::USIZE, span: e.span }, index, lock)
                     }
                 })
             }
@@ -1364,10 +1883,20 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
                     );
                 }
                 let index = self.expr_of(index, Ty::USIZE)?;
-                Ok(element(target.place, index, target.owner, target.lock))
+                Ok(self.element(target.place, index, target.owner, target.lock))
             }
             _ => unreachable!("callers check is_place"),
         }
+    }
+
+    /// An element of a `soa`. One that is not a struct is the only field of a struct that `check` made up.
+    fn element(&self, mut soa: Place, index: TypedExpr, owner: LocalId, lock: Lock) -> Target {
+        let Base::Soa { element, .. } = soa.ty.base else { unreachable!("callers check this") };
+        let index = Box::new(index);
+        soa.ty = self.globals.element_type(element);
+        let whole = soa.ty.base == Base::Struct(element);
+        soa.path.push(if whole { Step::Element(index) } else { Step::Column { field: 0, index } });
+        Target { place: soa, owner, lock }
     }
 
     fn field(&self, ty: Ty, name: Name<'src>) -> Result<(usize, Ty)> {
@@ -1417,6 +1946,7 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
                 }
                 (TypedExprKind::Float(*n), ty)
             }
+            ExprKind::Byte(b) => (TypedExprKind::Int(*b as i128), Ty::U8),
             ExprKind::Bool(b) => (TypedExprKind::Bool(*b), Ty::BOOL),
             ExprKind::StringLiteral(text) => (TypedExprKind::Str(text.clone()), Ty::STR),
             ExprKind::Var(_) | ExprKind::Field(..) | ExprKind::Index(..) | ExprKind::Unary(UnaryOp::Deref, _) => {
@@ -1443,6 +1973,9 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
             ExprKind::Binary(op, l, r) => {
                 use BinaryOp::*;
                 let compares = matches!(op, Eq | Ne | Lt | Le | Gt | Ge);
+                if let (Eq | Ne, Some(same)) = (op, self.same_text(*op, l, r, e.span)?) {
+                    return Ok(same);
+                }
                 let (l, r) = self.operands(l, r, if compares { None } else { hint })?;
                 let ty = l.ty;
                 if ty != r.ty {
@@ -1462,7 +1995,8 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
                     return Ok(TypedExpr { kind: TypedExprKind::Function(id), ty: to, span: e.span });
                 }
                 let x = self.expr(x, Some(to).filter(|ty| ty.is_int()))?;
-                if !to.is_numeric() || !(x.ty.is_numeric() || x.ty == Ty::BOOL && to.is_int()) {
+                let counts = x.ty == Ty::BOOL || x.ty.is_enum();
+                if !to.is_numeric() || !(x.ty.is_numeric() || counts && to.is_int()) {
                     let (from, to) = (self.globals.show(x.ty), self.globals.show(to));
                     return err(e.span, format!("cannot convert {from} to {to}"));
                 }
@@ -1488,7 +2022,7 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
             ExprKind::Call(name, args) if name.text == PRINT_TO => {
                 let (to, values) = match &args[..] {
                     [to, values @ ..] if !values.is_empty() => (to, values),
-                    _ => return err(e.span, "`print_to` needs a `soa` of bytes to write to, and at least one value"),
+                    _ => return err(e.span, "`print_to` needs a `soa[u8]` to write to, and at least one value"),
                 };
                 if self.in_simd() || self.in_gpu() || self.comptime {
                     let place = if self.comptime { "at compile time" } else { "inside a `simd for` or `gpu for`" };
@@ -1498,16 +2032,9 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
                 self.facts.needs_cpu = true;
                 let loans = self.loans.len();
                 let to = self.expr(to, None)?;
-                let bytes = match to.ty {
-                    Ty { base: Base::Soa { element, .. }, by: By::Mut } => {
-                        matches!(&self.globals.structs[element].fields[..], [FieldDef { ty: Ty::U8, .. }])
-                    }
-                    _ => false,
-                };
-                if !bytes {
+                if to.ty.by != By::Mut || !self.globals.is_bytes(to.ty) {
                     let ty = self.globals.show(to.ty);
-                    let needs = "needs a `&mut soa` of structs with a single `u8` field";
-                    return err(to.span, format!("`print_to` {needs}, not {ty}"));
+                    return err(to.span, format!("`print_to` needs a `&mut soa[u8]`, not {ty}"));
                 }
                 let values = self.printed(values, None)?;
                 self.loans.truncate(loans);
@@ -1515,7 +2042,17 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
             }
             ExprKind::Call(name, args) => match Math::from_name(name.text) {
                 Some(function) => return self.math(function, *name, args, hint, e.span),
-                None => return self.call(*name, args, e.span, false),
+                None => {
+                    let builtin = Builtin::from_name(name.text);
+                    let Some((builtin, count)) = builtin.filter(|_| !self.globals.function_ids.contains_key(name.text))
+                    else {
+                        return self.call(*name, args, e.span, Stored::Nowhere);
+                    };
+                    if builtin == Builtin::ReadFile {
+                        return err(e.span, "`read_file` gives a `soa`, which only a `let` can store");
+                    }
+                    return self.builtin(builtin, count, *name, args, e.span);
+                }
             },
             ExprKind::Struct(name, values) => {
                 let Some(&id) = self.globals.struct_ids.get(name.text) else {
@@ -1558,20 +2095,139 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
                 }
                 if ty.by != By::Value || ty.base == Base::Nothing {
                     let ty = self.globals.show(ty);
-                    return err(e.span, format!("an `if` cannot give {ty}, only numbers, `bool`s, `str`s and structs"));
+                    let what = "only numbers, `bool`s, `str`s, enums and structs";
+                    return err(e.span, format!("an `if` cannot give {ty}, {what}"));
                 }
                 (TypedExprKind::If(Box::new([cond, then, otherwise])), ty)
             }
-            ExprKind::Soa { .. } => return err(e.span, "a new `soa` must be stored directly in a `let`"),
+            ExprKind::Match(value, arms) => return self.match_value(value, arms, hint, e.span),
+            ExprKind::Soa { .. } | ExprKind::List(_) => {
+                return err(e.span, "a new `soa` must be stored directly in a `let`");
+            }
+            ExprKind::Slice(..) => return err(e.span, "a part of a `soa` can only be borrowed; write `&` before it"),
         };
         Ok(TypedExpr { kind, ty, span: e.span })
+    }
+
+    /// Like `expr`, but borrows by itself if `e` is the name of a `soa` of bytes. Only for what just looks at them.
+    fn view(&mut self, e: &Expr<'src>) -> Result<TypedExpr> {
+        if let ExprKind::Var(name) = e.kind
+            && self.is_variable(name)
+        {
+            let ty = self.place(e)?.place.ty;
+            let shared = Ty { by: By::Shared, ..ty };
+            if self.globals.is_bytes(shared) {
+                return if ty.is_soa() { self.borrow(e, false, e.span) } else { self.expr(e, Some(shared)) };
+            }
+        }
+        self.expr(e, None)
+    }
+
+    /// `l == r` or `l != r` if at least one side is a `soa` of bytes and the other one is that or a `str`.
+    fn same_text(&mut self, op: BinaryOp, l: &Expr<'src>, r: &Expr<'src>, span: Span) -> Result<Option<TypedExpr>> {
+        // Everything else is checked only once.
+        let mut is_bytes = |e: &Expr<'src>| -> Result<bool> {
+            let e = if let ExprKind::Unary(UnaryOp::Ref | UnaryOp::RefMut, x) = &e.kind { x } else { e };
+            match &e.kind {
+                ExprKind::Slice(..) => Ok(true),
+                ExprKind::Var(name) if self.is_variable(name) => {
+                    let ty = self.place(e)?.place.ty;
+                    Ok(self.globals.is_bytes(Ty { by: By::Shared, ..ty }))
+                }
+                _ => Ok(false),
+            }
+        };
+        if !is_bytes(l)? && !is_bytes(r)? {
+            return Ok(None);
+        }
+        self.compares_text(span)?;
+        let loans = self.loans.len();
+        let (l, r) = (self.view(l)?, self.view(r)?);
+        self.loans.truncate(loans);
+        let want = borrowed(self.globals.bytes(false), false);
+        let (l, r) = (self.globals.convert(l, want)?, self.globals.convert(r, want)?);
+        let kind = TypedExprKind::Binary(op, Box::new(l), Box::new(r));
+        Ok(Some(TypedExpr { kind, ty: Ty::BOOL, span }))
+    }
+
+    fn compares_text(&mut self, span: Span) -> Result<()> {
+        if self.in_simd() || self.in_gpu() {
+            return err(span, "text cannot be compared inside a `simd for` or `gpu for`");
+        }
+        self.facts.not_vectorizable = true;
+        self.facts.needs_cpu = true;
+        Ok(())
+    }
+
+    /// Something that the program does with text.
+    fn on_text(&mut self, builtin: Builtin, args: Vec<TypedExpr>, ty: Ty, span: Span) -> Result<TypedExpr> {
+        if self.in_simd() {
+            return err(span, "inside a `simd for`, this needs the bytes, borrowed before the loop: `&text[..]`");
+        }
+        self.facts.not_vectorizable = true;
+        Ok(TypedExpr { kind: TypedExprKind::Builtin(builtin, args), ty, span })
+    }
+
+    /// Calls something like `push`, which takes `count` arguments.
+    fn builtin(
+        &mut self,
+        builtin: Builtin,
+        count: usize,
+        name: Name<'src>,
+        args: &[Expr<'src>],
+        span: Span,
+    ) -> Result<TypedExpr> {
+        use Builtin::*;
+        let name = name.text;
+        if args.len() != count {
+            return err(span, format!("`{name}` takes {count} argument(s), not {}", args.len()));
+        }
+        let changes = matches!(builtin, Push | Pop | Resize | Append);
+        if self.in_simd() || self.in_gpu() || self.comptime && !changes {
+            let place = if self.comptime { "at compile time" } else { "inside a `simd for` or `gpu for`" };
+            return err(span, format!("`{name}` cannot run {place}"));
+        }
+        self.facts.not_vectorizable = true;
+        self.facts.needs_cpu = true;
+        let nothing = Ty::value(Base::Nothing);
+        let text = borrowed(self.globals.bytes(false), false);
+        let loans = self.loans.len();
+        let (args, ty) = match builtin {
+            Push | Pop | Resize | Append => {
+                let list = self.expr(&args[0], None)?;
+                let Ty { base: Base::Soa { element, grows: true, .. }, by: By::Mut } = list.ty else {
+                    let ty = self.globals.show(list.ty);
+                    return err(list.span, format!("`{name}` needs a `&mut soa[...; ..]`, which can grow, not {ty}"));
+                };
+                let ty = self.globals.element_type(element);
+                if builtin != Append {
+                    // The program works out the value first, and does not touch the `soa` before that.
+                    self.loans.truncate(loans);
+                }
+                let value = match builtin {
+                    Pop => return Ok(TypedExpr { kind: TypedExprKind::Builtin(Pop, vec![list]), ty, span }),
+                    Push => ty,
+                    Resize => Ty::USIZE,
+                    _ => borrowed(Base::Soa { element, len: None, grows: false }, false),
+                };
+                (vec![list, self.expr_of(&args[1], value)?], nothing)
+            }
+            ReadFile => (vec![self.expr_of(&args[0], text)?], Ty::value(self.globals.bytes(true))),
+            WriteFile => (vec![self.expr_of(&args[0], text)?, self.expr_of(&args[1], text)?], nothing),
+            FileExists => (vec![self.expr_of(&args[0], text)?], Ty::BOOL),
+            ReadLine => (vec![self.expr_of(&args[0], borrowed(self.globals.bytes(true), true))?], Ty::BOOL),
+            Argument => (vec![self.expr_of(&args[0], Ty::USIZE)?], Ty::STR),
+            ArgumentCount => (Vec::new(), Ty::USIZE),
+            Slice | Bytes | Length | Byte | Name => unreachable!("these have no name to call them by"),
+        };
+        self.loans.truncate(loans);
+        Ok(TypedExpr { kind: TypedExprKind::Builtin(builtin, args), ty, span })
     }
 
     /// The function that a name stands for, unless there is a variable of that name.
     fn function_name(&self, e: &Expr<'src>) -> Option<FunctionId> {
         let ExprKind::Var(name) = e.kind else { return None };
-        let hidden = self.scope.iter().any(|(n, _)| *n == name) || self.globals.constant_ids.contains_key(name);
-        self.globals.function_ids.get(name).copied().filter(|_| !hidden)
+        self.globals.function_ids.get(name).copied().filter(|_| !self.is_variable(name))
     }
 
     /// Whether `function as usize` works here, and C could call that function.
@@ -1602,18 +2258,30 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
 
     /// The values for a `print`. All of them must have the type `want`, if there is one.
     fn printed(&mut self, args: &[Expr<'src>], want: Option<Ty>) -> Result<Vec<TypedExpr>> {
-        let check = |arg| match want {
-            Some(want) => self.expr_of(arg, want),
-            None => self.expr(arg, None),
-        };
-        let args = args.iter().map(check).collect::<Result<Vec<_>>>()?;
-        match args.iter().find(|x| !x.ty.is_scalar() && x.ty != Ty::STR) {
-            Some(x) => {
-                let ty = self.globals.show(x.ty);
-                err(x.span, format!("`print` needs numbers, `bool`s or `str`s, not {ty}"))
+        let loans = self.loans.len();
+        let mut values = Vec::new();
+        for arg in args {
+            let mut x = match want {
+                Some(want) => self.expr_of(arg, want)?,
+                None => self.view(arg)?,
+            };
+            let text = x.ty.is_enum() || self.globals.is_bytes(x.ty);
+            if text && self.in_gpu() {
+                return err(x.span, format!("this prints text, {NO_STR_ON_GPU}"));
             }
-            None => Ok(args),
+            if !x.ty.is_scalar() && x.ty != Ty::STR && !text {
+                let ty = self.globals.show(x.ty);
+                return err(x.span, format!("`print` needs numbers, `bool`s, enums or text, not {ty}"));
+            }
+            if x.ty.is_enum() {
+                self.facts.uses_str = true;
+                let span = x.span;
+                x = TypedExpr { kind: TypedExprKind::Builtin(Builtin::Name, vec![x]), ty: Ty::STR, span };
+            }
+            values.push(x);
         }
+        self.loans.truncate(loans);
+        Ok(values)
     }
 
     fn int(&self, n: i128, hint: Option<Ty>, span: Span) -> Result<TypedExpr> {
@@ -1646,6 +2314,20 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
     }
 
     fn read(&mut self, e: &Expr<'src>, hint: Option<Ty>) -> Result<TypedExpr> {
+        if let Some(variant) = self.variant(e)? {
+            return Ok(variant);
+        }
+        if let ExprKind::Field(base, Name { text: "len", .. }) = &e.kind
+            && let Some(text) = self.text(base)?
+        {
+            return self.on_text(Builtin::Length, vec![text], Ty::USIZE, e.span);
+        }
+        if let ExprKind::Index(base, index) = &e.kind
+            && let Some(text) = self.text(base)?
+        {
+            let index = self.expr_of(index, Ty::USIZE)?;
+            return self.on_text(Builtin::Byte, vec![text, index], Ty::U8, e.span);
+        }
         if !is_place(e) {
             let ExprKind::Field(base, name) = &e.kind else {
                 return err(e.span, "only a variable can be indexed or dereferenced");
@@ -1659,8 +2341,11 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
         {
             let mut target = self.place(base)?;
             target.deref();
-            // The length never changes, so reading it is fine even during a mutable borrow.
             if let Base::Soa { .. } = target.place.ty.base {
+                // Otherwise it never changes, so reading it is fine even during a mutable borrow.
+                if let Base::Soa { grows: true, .. } = target.place.ty.base {
+                    self.require_free(target.owner, Access::Use, e.span)?;
+                }
                 return Ok(TypedExpr { kind: TypedExprKind::SoaLen(target.place), ty: Ty::USIZE, span: e.span });
             }
         }
@@ -1714,6 +2399,8 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
             TypedExprKind::If(parts) => parts.iter().all(|part| self.is_known(part)),
             // Calls that are known have been replaced already.
             TypedExprKind::Call(..)
+            | TypedExprKind::Builtin(..)
+            | TypedExprKind::With(..)
             | TypedExprKind::Function(_)
             | TypedExprKind::Print(_)
             | TypedExprKind::PrintTo(..)
@@ -1748,8 +2435,7 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
         Ok(TypedExpr { kind: TypedExprKind::Math(function, operands), ty, span })
     }
 
-    /// `table` allows a function that returns a `soa`.
-    fn call(&mut self, name: Name<'src>, args: &[Expr<'src>], span: Span, table: bool) -> Result<TypedExpr> {
+    fn call(&mut self, name: Name<'src>, args: &[Expr<'src>], span: Span, stored: Stored) -> Result<TypedExpr> {
         let Some(&id) = self.globals.function_ids.get(name.text) else {
             return err(name.span, format!("unknown function `{}`", name.text));
         };
@@ -1758,18 +2444,23 @@ impl<'g, 'p, 'src> Checker<'g, 'p, 'src> {
         if self.comptime && !self.globals.program.functions[id].comptime {
             return err(name.span, format!("`{}` is not a `comptime fn`, so it cannot run at compile time", name.text));
         }
-        if matches!(ret.base, Base::Soa { .. }) && !table {
-            return err(span, format!("`{}` returns a `soa`, which only a `comptime let` can store", name.text));
+        if let Base::Soa { grows, .. } = ret.base
+            && !(stored == Stored::Constant || stored == Stored::Let && grows)
+        {
+            let what = if grows { "`let`" } else { "`comptime let`" };
+            return err(span, format!("`{}` returns a `soa`, which only a {what} can store", name.text));
         }
         if args.len() != params.len() {
             return err(span, format!("`{}` takes {} argument(s), not {}", name.text, params.len(), args.len()));
         }
         // Borrows pile up from argument to argument, which is what catches `f(&mut a, &mut a)`.
         let loans = self.loans.len();
-        let args = args.iter().zip(params).map(|(arg, &ty)| self.expr_of(arg, ty)).collect::<Result<_>>()?;
+        let args = args.iter().zip(params).map(|(arg, &ty)| self.expr_of(arg, ty)).collect::<Result<Vec<_>>>()?;
+        let parts = args.iter().filter(|arg| self.is_part(arg)).map(|arg| (id, arg.span));
+        self.facts.part_calls.extend(parts.collect::<Vec<_>>());
         self.loans.truncate(loans);
         let mut call = TypedExpr { kind: TypedExprKind::Call(id, args), ty: *ret, span };
-        if self.globals.program.functions[id].comptime {
+        if self.globals.program.functions[id].comptime && !ret.is_soa() {
             call = self.fold(call, &format!("`{}`", name.text))?;
         }
         if let TypedExprKind::Call(..) = call.kind {
@@ -1797,12 +2488,20 @@ fn works_on(op: BinaryOp, ty: Ty) -> bool {
     }
 }
 
-fn element(mut soa: Place, index: TypedExpr, owner: LocalId, lock: Lock) -> Target {
-    if let Base::Soa { element, .. } = soa.ty.base {
-        soa.ty = Ty::value(Base::Struct(element));
-    }
-    soa.path.push(Step::Element(Box::new(index)));
-    Target { place: soa, owner, lock }
+/// Whether `value` is in one of the ranges, each given by its first and last value.
+fn is_one_of(value: &TypedExpr, ranges: Vec<[TypedExpr; 2]>) -> TypedExpr {
+    let binary = |op, l: TypedExpr, r: TypedExpr| {
+        let span = r.span;
+        TypedExpr { kind: TypedExprKind::Binary(op, Box::new(l), Box::new(r)), ty: Ty::BOOL, span }
+    };
+    let tests = ranges.into_iter().map(|[first, last]| match (&first.kind, &last.kind) {
+        (TypedExprKind::Int(a), TypedExprKind::Int(b)) if a != b => {
+            let above = binary(BinaryOp::Ge, value.clone(), first);
+            binary(BinaryOp::And, above, binary(BinaryOp::Le, value.clone(), last))
+        }
+        _ => binary(BinaryOp::Eq, value.clone(), first),
+    });
+    tests.reduce(|a, b| binary(BinaryOp::Or, a, b)).expect("every case has a pattern")
 }
 
 /// `i` for `soa[i]` or `soa[i].x`, when `i` is just a variable.
@@ -1846,6 +2545,7 @@ fn is_literal(e: &Expr) -> bool {
         // Right side first: in a long `a + b + c + ...` it is the short one.
         ExprKind::Binary(_, l, r) => is_literal(r) && is_literal(l),
         ExprKind::If(parts) => parts[1..].iter().all(is_literal),
+        ExprKind::Match(_, arms) => arms.iter().all(|arm| is_literal(&arm.then)),
         _ => false,
     }
 }
@@ -1939,8 +2639,8 @@ mod tests {
             let TypedStmt::Let { value, .. } = &main.body[1] else { panic!() };
             let TypedExprKind::Call(0, args) = &value.kind else { panic!() };
             let TypedExprKind::Borrow(swarm) = &args[0].kind else { panic!() };
-            assert_eq!(swarm.ty.base, Base::Soa { element: 0, len: Some(100000) });
-            assert_eq!(args[0].ty, Ty { base: Base::Soa { element: 0, len: None }, by: By::Mut });
+            assert_eq!(swarm.ty.base, Base::Soa { element: 0, len: Some(100000), grows: false });
+            assert_eq!(args[0].ty, Ty { base: Base::Soa { element: 0, len: None, grows: false }, by: By::Mut });
             assert_eq!(args[1].ty, Ty::value(Base::F32));
         });
     }
@@ -2024,7 +2724,7 @@ mod tests {
             )
         };
         accepts(&through("parallel"));
-        rejects(&through("gpu"), "cannot run inside a `gpu for`: it needs an `extern` function", "two");
+        rejects(&through("gpu"), "cannot run inside a `gpu for`: it needs files, an `extern` function", "two");
         rejects(&through("simd"), "only functions without borrows", "two");
     }
 
@@ -2117,8 +2817,8 @@ mod tests {
         accepts(&with("let n = print_to(&mut t, 1, 2.5, true, \"text\"); let m: usize = n;"));
         accepts(&with("parallel for i in 0..9 { let mut own = soa[B; 9]; print_to(&mut own, i); }"));
         rejects(&with("print_to(&mut t);"), "at least one value", "print_to(&mut t)");
-        rejects(&with("print_to(ps, 1);"), "with a single `u8` field", "ps");
-        rejects(&with("print_to(ro, 1);"), "needs a `&mut soa`", "ro");
+        rejects(&with("print_to(ps, 1);"), "needs a `&mut soa[u8]`", "ps");
+        rejects(&with("print_to(ro, 1);"), "needs a `&mut soa[u8]`", "ro");
         rejects(&with("print_to(&mut t, ps[0]);"), "needs numbers", "ps[0]");
         rejects(
             &with("gpu for p in ps { let mut own = soa[B; 9]; print_to(&mut own, p.x); }"),
@@ -2138,7 +2838,11 @@ mod tests {
             "must be a constant",
             "n",
         );
-        rejects("fn f(a: &soa[f32]) {}", "a `soa` holds structs, and `f32` is not one", "f32");
+        rejects(
+            "fn f(a: &soa[&f32]) {}",
+            "a `soa` holds numbers, `bool`s, enums or structs of those, not `&f32`",
+            "&f32",
+        );
         rejects("struct A { p: Particle } fn f(a: &soa[A]) {}", "`A.p` is `Particle`", "A");
         rejects("fn f(a: soa[Particle; 4]) {}", "must be borrowed", "soa[Particle; 4]");
         for (len, message) in [
@@ -2187,7 +2891,7 @@ mod tests {
         rejects("fn sqrt(x: f32) -> f32 { return x; }", "`sqrt` is built in", "sqrt");
         rejects("fn print(x: f32) { }", "`print` is built in", "print");
         rejects("fn max(x: f32) { }", "`max` is built in", "max");
-        body_rejects("print(a, ps[0]);", "`print` needs numbers, `bool`s or `str`s, not `Particle`", "ps[0]");
+        body_rejects("print(a, ps[0]);", "`print` needs numbers, `bool`s, enums or text, not `Particle`", "ps[0]");
         body_rejects("print();", "`print` needs at least one value", "print()");
         body_rejects("let x = print(a);", "returns nothing", "print(a)");
         body_accepts("print(a); print(f, n, true, 1.5); print_f32(f); print_f32(1.0); print_f64(1.5); print_i64(-3);");
@@ -2460,6 +3164,190 @@ mod tests {
     }
 
     #[test]
+    fn plain_soas_and_lists() {
+        accepts(
+            "enum Kind { A, B } comptime let T: soa[u8; 3] = ['a', 'b', 'c']; comptime let U = [1.5, 2.0];
+             fn sum(xs: &soa[f32]) -> f32 { let mut t: f32 = 0.0; simd for x in xs { t += x; } return t; }
+             fn change(xs: &mut soa[bool], x: &mut i32) { xs[0] = !xs[0]; *x += 1; }
+             fn on_card(xs: &mut soa[i32]) { for x in &xs[..1] { print(x); } gpu for x in xs { x += 1; } }
+             fn f(n: usize) {
+                 let mut flags = soa[bool; n]; let mut ints = [1, 2, 3]; let kinds = [Kind.A, Kind.B];
+                 change(&mut flags, &mut ints[1]); for x in ints { x *= 2; } let k: Kind = kinds[0];
+                 let floats: soa[f32; 2] = [1.0, 2.0]; let s = sum(&floats) + sum(&floats[1..]); let t = T[0] == 'a';
+                 parallel for i in 0..n { flags[i] = i % 2 == 0; } gpu for x in ints { x += 1; }
+             }",
+        );
+        rejects("fn f() { let a = [1, 2.5]; }", "expected `i32`, found `f64`", "2.5");
+        rejects("fn f() { let a: soa[i32; 3] = [1, 2]; }", "expected `soa[i32; 3]`, found `soa[i32; 2]`", "[1, 2]");
+        rejects("fn f() { let a = []; }", "an empty list says nothing about its type", "[]");
+        rejects("fn f() { let a = [\"x\"]; }", "not `str`", "\"x\"");
+        rejects("fn f() { let a = soa[i32; 3]; let b = a; }", "never copied", "a");
+        rejects("fn f() { let a = soa[i32; 3]; a[0] = 1; }", "only `let mut` variables can change", "a[0]");
+        rejects("fn f(a: &soa[i32]) { let b = a[1..]; }", "can only be borrowed", "a[1..]");
+        rejects("fn f(a: &soa[i32]) { let b = &mut a[1..]; }", "immutable `&` borrow", "a");
+        rejects(
+            "fn g(a: &mut soa[i32], b: &soa[i32]) { } fn f(a: &mut soa[i32]) { g(&mut a[1..], &a[..1]); }",
+            "mutably borrowed",
+            "&a[..1]",
+        );
+        let why = "can start a `gpu for`, which cannot use a part of a `soa`";
+        rejects(
+            "fn f(a: &soa[i32]) { gpu for i in 0..9 { print(a[i]); } } fn g(a: &soa[i32]) { f(a); f(&a[1..]); }",
+            why,
+            "&a[1..]",
+        );
+        let why = "this loop uses `b`, but it is a `gpu for`";
+        rejects("fn f(a: &soa[i32]) { let b = &a[1..]; let c = b; gpu for i in 0..9 { print(b[i]); } }", why, "i");
+    }
+
+    #[test]
+    fn growing_soas() {
+        let with = |stmts: &str| {
+            format!(
+                "fn more(xs: &mut soa[i32; ..]) {{ push(xs, 1); }} fn look(xs: &soa[i32]) -> usize {{ return xs.len; }}
+                 fn make(n: usize) -> soa[i32; ..] {{ let mut xs = soa[i32; ..]; resize(&mut xs, n); return xs; }}
+                 fn again() -> soa[i32; ..] {{ return make(2); }}
+                 fn f(ps: &mut soa[Particle], ro: &mut soa[i32; ..]) {{ let mut xs = make(3); {stmts} }}"
+            )
+        };
+        for stmts in [
+            "push(&mut xs, xs[0] + xs.len as i32); push(&mut xs, pop(&mut xs)); more(&mut xs); more(ro); look(ro); look(&xs);",
+            "append(&mut xs, &ro[1..]); append(&mut xs, ro); for x in xs { x += 1; } while xs.len > 0 { pop(&mut xs); }",
+            "parallel for x in xs { x += 1; } parallel for i in 0..xs.len { let mut own = make(i); more(&mut own); xs[i] = 1; }",
+            "let ys: soa[f64; ..] = [1.0, 2.0]; gpu for x in xs { x += ys.len as i32; } let p = &mut xs; push(p, p[0]);",
+        ] {
+            accepts(&with(stmts));
+        }
+        let borrowed = "cannot borrow `xs` as mutable: it is already";
+        for (stmts, message, at) in [
+            ("let r = &xs; push(&mut xs, 1);", borrowed, "&mut xs"),
+            ("let r = &mut xs[0]; push(&mut xs, 1);", borrowed, "&mut xs"),
+            ("for x in xs { push(&mut xs, 1); }", borrowed, "&mut xs"),
+            ("for x in &xs[1..] { pop(&mut xs); }", borrowed, "&mut xs"),
+            ("append(&mut xs, &xs);", "cannot borrow `xs`: it is already mutably borrowed", "&xs"),
+            ("let p = &mut xs; print(xs.len);", "cannot use `xs`: it is already mutably borrowed by `p`", "xs.len"),
+            ("let t = make(1)[0];", "returns a `soa`, which only a `let` can store", "make(1)"),
+            ("print(make(1).len);", "returns a `soa`, which only a `let` can store", "make(1)"),
+            ("make(1);", "returns a `soa`, which only a `let` can store", "make(1)"),
+            ("xs = make(1);", "a whole `soa` cannot be assigned", "xs"),
+            ("push(&xs, 1);", "`push` needs a `&mut soa[...; ..]`, which can grow, not `&soa[i32]`", "&xs"),
+            ("push(ps, 1);", "which can grow, not `&mut soa[Particle]`", "ps"),
+            ("let mut a = [1]; more(&mut a);", "expected `&mut soa[i32; ..]`, found `&mut soa[i32; 1]`", "&mut a"),
+            ("push(&mut xs, 1.5);", "expected `i32`, found `f64`", "1.5"),
+            ("push(&mut xs);", "`push` takes 2 argument(s), not 1", "push(&mut xs)"),
+            (
+                "parallel for i in 0..9 { push(&mut xs, 1); }",
+                "cannot borrow `xs` as mutable inside a `parallel for`",
+                "&mut xs",
+            ),
+            ("gpu for i in 0..9 { let mut a = soa[i32; ..]; }", "must be a constant", "i32"),
+            ("simd for p in ps { let mut a = soa[i32; ..]; }", "cannot be created inside a `simd for`", "soa[i32; ..]"),
+        ] {
+            rejects(&with(stmts), message, at);
+        }
+        rejects("fn f(xs: soa[i32; ..]) { }", "must be borrowed", "soa[i32; ..]");
+        rejects("fn f(xs: &soa[i32; ..]) { push(xs, 1); }", "not `&soa[i32]`", "xs");
+        rejects("extern { fn c(x: &mut soa[i32; ..]); }", "C cannot make a `soa` longer", "&mut soa[i32; ..]");
+        rejects(
+            "fn f() -> soa[i32; ..] { let a = [1]; return a; }",
+            "expected `soa[i32; ..]`, found `soa[i32; 1]`",
+            "a",
+        );
+        // Names that a program uses itself stay its own.
+        accepts("fn push(a: i32) -> i32 { return a; } fn f() { let arg = push(1); print(arg); }");
+        accepts(
+            "comptime fn odd(n: usize) -> soa[i32; ..] {
+                 let mut all = soa[i32; ..]; for i in 0..n { push(&mut all, 2 * (i as i32) + 1); } return all;
+             }
+             comptime let ODD = odd(5); fn f() -> i32 { let more = odd(7); return ODD[4] + more[0]; }",
+        );
+    }
+
+    #[test]
+    fn enums_and_matches() {
+        let with = |stmts: &str| {
+            format!(
+                "enum Kind {{ Small, Big, Huge }} struct Item {{ kind: Kind, n: i32 }}
+                 fn size(k: Kind) -> i32 {{ match k {{ Kind.Small => return 1, Kind.Big | Kind.Huge => return 2 }} }}
+                 fn f(k: Kind, n: i32, b: u8, s: str, t: &soa[u8], items: &mut soa[Item]) {{ {stmts} }}"
+            )
+        };
+        for stmts in [
+            "let a = match k { Kind.Small => 1, Kind.Big => 2, Kind.Huge => 3 }; let same = k == Kind.Big; print(k, k as i32);",
+            "match n { 1 | 2 => print(1), 3..=9 => { }, -5 => return, _ => print(2) } let x: f32 = match n { 0 => 1.0, _ => 2.0 };",
+            "let c = match b { 0..='/' => 1, '0'..='9' => 2, ':'..=255 => 3 }; match s { \"a\" => { }, _ => { } }",
+            "match t { \"quit\" => { }, _ => { } } let y = match t[..1] { \"a\" | \"b\" => true, _ => false };",
+            "for i in 0..9 { match n > 3 { true => break, false => continue } }",
+            "simd for p in items { p.n = match p.kind { Kind.Small => 1, _ => p.n }; } gpu for p in items { p.kind = Kind.Big; }",
+        ] {
+            accepts(&with(&stmts.replace("t[..1] {", "n {").replace("\"a\" | \"b\" => true", "1 | 2 => true")));
+        }
+        for (stmts, message, at) in [
+            ("let a = match k { Kind.Small => 1, Kind.Big => 2 };", "does not handle `Kind.Huge`", "k"),
+            ("match n { 1 => { } }", "does not handle every value", "n"),
+            ("match n { 1 => { } 0..=5 => { } _ => { } }", "an earlier case covers this already", "0..=5"),
+            ("match n { _ => { } 1 => { } }", "must be the last case", "_"),
+            ("match n { 5..=1 => { } _ => { } }", "this range is empty", "5..=1"),
+            ("match n { b => { } _ => { } }", "expected `i32`, found `u8`", "b"),
+            ("let m = 1; match n { m => { } _ => { } }", "must be a constant", "m"),
+            ("match 1.5 { _ => { } }", "not `f64`", "1.5"),
+            ("let a = match n { 1 => 1.5, _ => true };", "expected `bool`, found `f64`", "1.5"),
+            ("let a = Kind.Tiny;", "enum `Kind` has no variant `Tiny`", "Tiny"),
+            ("let a: i32 = Kind.Big;", "expected `i32`, found `Kind`", "Kind.Big"),
+            ("let a = Kind.Big + Kind.Big;", "does not work on `Kind`", "Kind.Big + Kind.Big"),
+            ("let a = 1 as Kind;", "cannot convert `i32` to `Kind`", "1 as Kind"),
+            (
+                "gpu for p in items { print(p.kind); }",
+                "this prints text, which cannot be used inside a `gpu for`",
+                "p.kind",
+            ),
+        ] {
+            rejects(&with(stmts), message, at);
+        }
+        rejects("enum K { A, A }", "variant `A` appears twice", "A");
+        rejects("enum K { } ", "needs at least one variant", "K");
+        rejects("enum Particle { A }", "already the name of a struct", "Particle");
+    }
+
+    #[test]
+    fn text_and_files() {
+        let with = |stmts: &str| {
+            format!("fn f(s: str, n: usize, b: &soa[u8], out: &mut soa[u8; ..], ps: &mut soa[Particle]) {{ {stmts} }}")
+        };
+        for stmts in [
+            "let n = s.len + \"abc\".len; let c: u8 = s[0]; for c in s { print(c); } for c in &b[1..n] { } for c in &s[1..] { }",
+            "parallel for i in 0..9 { if out == s { print(out, i); } match out { \"a\" => { } _ => { } } } push(out, 'b');",
+            "let same = b == s || &b[1..] != \"x\" || out == b; if out == \"a\" { push(out, 'b'); } print(b, out, &s[1..]);",
+            "let t = read_file(s); let u = read_file(&b[1..]); write_file(\"out.txt\", &t); let e = file_exists(s);",
+            "while read_line(out) { print(out); } for i in 0..arg_count() { print(arg(i)); } let a = arg(0); append(out, a);",
+            "let mut t = soa[u8; ..]; print_to(&mut t, 1, \"a\", b); append(&mut t, \"text\"); append(&mut t, &t2[..]);",
+        ] {
+            accepts(&with(&stmts.replace("append(&mut t, &t2[..]);", "")));
+        }
+        for (stmts, message, at) in [
+            ("read_file(s);", "`read_file` gives a `soa`, which only a `let` can store", "read_file(s)"),
+            ("let t = read_file(1);", "expected `&soa[u8]`, found `i32`", "1"),
+            ("write_file(s, 5);", "expected `&soa[u8]`, found `i32`", "5"),
+            ("let t = &mut s[1..];", "the text of a `str` never changes", "&mut s[1..]"),
+            ("s[0] = 'a';", "only a `soa` can be indexed, not `str`", "s"),
+            ("simd for p in ps { p.x = s[0] as f32; }", "inside a `simd for`, this needs the bytes", "s[0]"),
+            ("simd for p in ps { if b == s { p.x = 1.0; } }", "text cannot be compared inside a `simd for`", "b == s"),
+            (
+                "gpu for p in ps { write_file(\"a\", b); }",
+                "`write_file` cannot run inside a `simd for` or `gpu for`",
+                "write_file(\"a\", b)",
+            ),
+            ("let same = b == 1;", "expected `&soa[u8]`, found `i32`", "1"),
+            ("let x = ps == b;", "expected `&soa[u8]`, found `&mut soa[Particle]`", "ps"),
+        ] {
+            rejects(&with(stmts), message, at);
+        }
+        rejects("comptime let N = arg_count();", "`arg_count` cannot run at compile time", "arg_count()");
+        accepts("comptime let N = \"abc\".len; comptime let C = \"abc\"[1]; fn f() { let a = soa[i32; N]; }");
+        rejects("comptime let C = \"abc\"[3];", "index 3 is out of range for length 3", "3");
+    }
+
+    #[test]
     fn strings() {
         const UNIT: &str =
             r#"struct Unit { name: str, size: f32 } comptime let METER = Unit { name: "metre", size: 1.0 };"#;
@@ -2484,13 +3372,17 @@ mod tests {
             body_rejects(&format!("let x = {operation};"), "this operator does not work on `str`", operation);
         }
         body_rejects(r#"let x = "5" as i32;"#, "cannot convert `str` to `i32`", r#""5" as i32"#);
-        body_rejects(r#"let s = "abc"; let n = s.len;"#, "`str` has no fields", "len");
+        body_rejects(r#"let s = "abc"; let n = s.size;"#, "`str` has no fields", "size");
         rejects("fn f(s: &str) { }", "write `str` without the `&`", "&str");
 
         // A `soa` has a column for each number, and the CPU's memory is out of reach for a GPU.
         rejects(&format!("{UNIT} fn f() {{ let s = soa[Unit; 4]; }}"), "but `Unit.name` is `str`", "Unit");
         rejects(&format!("{UNIT} fn f(s: &soa[Unit]) {{ }}"), "but `Unit.name` is `str`", "Unit");
-        rejects("fn f(s: &soa[str]) { }", "a `soa` holds structs, and `str` is not one", "str");
+        rejects(
+            "fn f(s: &soa[str]) { }",
+            "a `soa` holds numbers, `bool`s, enums or structs of those, not `str`",
+            "str",
+        );
         let gpu = |stmts: &str| {
             format!(
                 r#"{UNIT} fn look(u: &Unit) -> f32 {{ return u.size; }}
@@ -2579,7 +3471,7 @@ mod tests {
 
         let table = "comptime fn t() -> soa[Particle; 2] { let t = soa[Particle; 2]; return t; }";
         rejects(&format!("{table} fn f() {{ let x = t(); }}"), "only a `comptime let` can store", "t()");
-        rejects("fn t() -> soa[Particle; 2] { }", "a return value cannot be a borrow or a `soa`", "soa[Particle; 2]");
+        rejects("fn t() -> soa[Particle; 2] { }", "a function can only return a `soa` that grows", "soa[Particle; 2]");
         rejects("comptime fn t() -> soa[Particle] { }", "needs a length", "soa[Particle]");
         rejects(
             "comptime fn t() -> soa[Particle; 3] { let t = soa[Particle; 2]; return t; }",

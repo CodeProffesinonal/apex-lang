@@ -5,6 +5,7 @@ use crate::diagnostics::Span;
 #[derive(Debug, Default)]
 pub struct Program<'src> {
     pub structs: Vec<Struct<'src>>,
+    pub enums: Vec<Enum<'src>>,
     pub constants: Vec<Constant<'src>>,
     pub functions: Vec<Function<'src>>,
     /// Names from `extern "name" { ... }`, for the linker.
@@ -29,6 +30,13 @@ pub struct Name<'src> {
 pub struct Struct<'src> {
     pub name: Name<'src>,
     pub fields: Vec<Field<'src>>,
+}
+
+/// `enum Name { First, Second }`
+#[derive(Debug)]
+pub struct Enum<'src> {
+    pub name: Name<'src>,
+    pub variants: Vec<Name<'src>>,
 }
 
 /// `name: type`, for both struct fields and function parameters.
@@ -66,10 +74,11 @@ pub enum TypeKind<'src> {
     Bool,
     Str,
     Struct(&'src str),
-    /// `soa[T]`, or `soa[T; N]` when the length is part of the type
+    /// `soa[T]`, or `soa[T; N]` when the length is part of the type, or `soa[T; ..]` if it `grows`
     Soa {
         element: Box<Type<'src>>,
         len: Option<Box<Expr<'src>>>,
+        grows: bool,
     },
     /// `&T` or `&mut T`
     Ref {
@@ -114,6 +123,7 @@ pub enum StmtKind<'src> {
         cond: Expr<'src>,
         body: Block<'src>,
     },
+    Match(Expr<'src>, Vec<Arm<'src, Block<'src>>>),
     For {
         /// Then `parallel` is set as well: the same rules apply.
         gpu: bool,
@@ -125,6 +135,23 @@ pub enum StmtKind<'src> {
     },
     Break,
     Continue,
+}
+
+/// `1 | 5..=9 => what` in a `match`, where `what` is a block or a value.
+#[derive(Debug)]
+pub struct Arm<'src, T> {
+    pub patterns: Vec<Pattern<'src>>,
+    pub then: T,
+    pub span: Span,
+}
+
+#[derive(Debug)]
+pub enum Pattern<'src> {
+    /// `_`
+    Any,
+    Value(Expr<'src>),
+    /// `first..=last`
+    Range(Expr<'src>, Expr<'src>),
 }
 
 #[derive(Debug)]
@@ -145,6 +172,8 @@ pub struct Expr<'src> {
 pub enum ExprKind<'src> {
     /// Unsigned: a leading minus is a separate `Neg`.
     Int(u64),
+    /// `'a'`, which is a `u8`
+    Byte(u8),
     Float(f64),
     Bool(bool),
     /// Without the quotes, and with escape sequences replaced.
@@ -155,18 +184,24 @@ pub enum ExprKind<'src> {
     Cast(Box<Expr<'src>>, Type<'src>),
     Field(Box<Expr<'src>>, Name<'src>),
     Index(Box<Expr<'src>>, Box<Expr<'src>>),
+    /// `soa[start..end]`, where both ends can be left out
+    Slice(Box<Expr<'src>>, [Option<Box<Expr<'src>>>; 2]),
     Call(Name<'src>, Vec<Expr<'src>>),
     /// `Particle { x: 1.0, y: 2.0 }`
     Struct(Name<'src>, Vec<(Name<'src>, Expr<'src>)>),
-    /// `soa[Particle; 1000]`
+    /// `soa[Particle; 1000]`, or `soa[Particle; ..]` without a length
     Soa {
         element: Type<'src>,
-        len: Box<Expr<'src>>,
+        len: Option<Box<Expr<'src>>>,
     },
+    /// `[1, 2, 3]`
+    List(Vec<Expr<'src>>),
     /// `comptime { statements value }`
     Comptime(Block<'src>),
     /// `if cond { value } else { value }`
     If(Box<[Expr<'src>; 3]>),
+    /// `match value { 1 => value, _ => value }`
+    Match(Box<Expr<'src>>, Vec<Arm<'src, Expr<'src>>>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

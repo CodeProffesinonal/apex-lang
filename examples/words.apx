@@ -1,0 +1,140 @@
+// Prints the most common words of a file, and how many times each of them appears:
+//
+//     apex run examples/words.apx README.md 5
+//
+// Without a file name, it reads from standard input. Without a number, it prints 10 words.
+
+struct Word {
+    start: usize,
+    len: usize,
+    count: i32,
+}
+
+enum Letter {
+    Lower,
+    Upper,
+    Other,
+}
+
+// Letters outside of ASCII have several bytes, all from 128 on.
+fn letter(byte: u8) -> Letter {
+    return match byte {
+        'a'..='z' | 128..=255 => Letter.Lower,
+        'A'..='Z' => Letter.Upper,
+        _ => Letter.Other,
+    };
+}
+
+fn hash(word: &soa[u8]) -> usize {
+    let mut hash: usize = 5381;
+    for byte in word {
+        hash = hash * 33 ^ byte as usize;
+    }
+    return hash;
+}
+
+// `slots` has the number of a word plus one at the place its hash points to, or at the next free one.
+fn find(text: &soa[u8], words: &soa[Word], slots: &soa[usize], word: &soa[u8]) -> usize {
+    let mut slot = hash(word) % slots.len;
+    while slots[slot] != 0 {
+        let other = words[slots[slot] - 1];
+        if &text[other.start..other.start + other.len] == word {
+            break;
+        }
+        slot = (slot + 1) % slots.len;
+    }
+    return slot;
+}
+
+// Makes all letters small, and finds out which words there are.
+fn count(text: &mut soa[u8]) -> soa[Word; ..] {
+    let mut words = soa[Word; ..];
+    let mut slots = soa[usize; ..];
+    resize(&mut slots, 1024);
+    let mut start: usize = 0;
+    for i in 0..text.len + 1 {
+        if i < text.len {
+            match letter(text[i]) {
+                Letter.Lower => continue,
+                Letter.Upper => {
+                    text[i] += 'a' - 'A';
+                    continue;
+                }
+                Letter.Other => {}
+            }
+        }
+        if i > start {
+            let slot = find(text, &words, &slots, &text[start..i]);
+            if slots[slot] == 0 {
+                push(&mut words, Word { start: start, len: i - start, count: 0 });
+                slots[slot] = words.len;
+            }
+            words[slots[slot] - 1].count += 1;
+            // At most half of the slots are in use, so that words are found quickly.
+            if words.len * 2 > slots.len {
+                let size = slots.len * 2;
+                resize(&mut slots, 0);
+                resize(&mut slots, size);
+                for w in 0..words.len {
+                    let end = words[w].start + words[w].len;
+                    let free = find(text, &words, &slots, &text[words[w].start..end]);
+                    slots[free] = w + 1;
+                }
+            }
+        }
+        start = i + 1;
+    }
+    return words;
+}
+
+fn read_input() -> soa[u8; ..] {
+    let mut text = soa[u8; ..];
+    let mut line = soa[u8; ..];
+    while read_line(&mut line) {
+        append(&mut text, &line);
+        push(&mut text, '\n');
+    }
+    return text;
+}
+
+fn number(digits: str) -> usize {
+    let mut number: usize = 0;
+    for digit in digits {
+        match digit {
+            '0'..='9' => number = number * 10 + (digit - '0') as usize,
+            _ => return 0,
+        }
+    }
+    return number;
+}
+
+fn print_most_common(text: &soa[u8], words: &mut soa[Word], number: usize) {
+    for n in 0..min(number, words.len) {
+        let mut best: usize = 0;
+        for i in 0..words.len {
+            if words[i].count > words[best].count {
+                best = i;
+            }
+        }
+        let word = words[best];
+        print(word.count, &text[word.start..word.start + word.len]);
+        words[best].count = 0;
+    }
+}
+
+fn show(text: &mut soa[u8], number: usize) {
+    let mut words = count(text);
+    print(words.len, "different words");
+    print_most_common(text, &mut words, number);
+}
+
+fn main() {
+    let lines = if arg_count() > 1 { number(arg(1)) } else { 10 };
+    if arg_count() > 0 {
+        let mut text = read_file(arg(0));
+        show(&mut text, lines);
+    } else {
+        let mut text = read_input();
+        show(&mut text, lines);
+    }
+}

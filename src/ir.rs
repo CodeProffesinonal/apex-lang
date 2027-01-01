@@ -8,6 +8,8 @@ use crate::diagnostics::Span;
 
 /// Index into `TypedModule::structs`.
 pub type StructId = usize;
+/// Index into `TypedModule::enums`.
+pub type EnumId = usize;
 /// Index into `TypedModule::functions`.
 pub type FunctionId = usize;
 /// Index into `TypedFunction::locals`.
@@ -29,10 +31,15 @@ pub enum Base {
     /// Text that never changes and lives as long as the program, so copies only copy its address.
     Str,
     Struct(StructId),
-    /// `len` is `None` only behind a borrow.
+    /// Stored as the number of the variant.
+    Enum(EnumId),
     Soa {
+        /// For a `soa` of plain numbers, `bool`s or enums, a struct made up by the checker with a single field.
         element: StructId,
+        /// `None` if it is only known while the program runs.
         len: Option<u64>,
+        /// Made with `soa[T; ..]`. A borrow that only reads never has this set.
+        grows: bool,
     },
 }
 
@@ -72,7 +79,7 @@ impl Ty {
     pub fn bits(self) -> u32 {
         match self.base {
             Base::U8 => 8,
-            Base::I32 => 32,
+            Base::I32 | Base::Enum(_) => 32,
             _ => 64,
         }
     }
@@ -86,7 +93,16 @@ impl Ty {
     }
 
     pub fn is_scalar(self) -> bool {
-        self.is_numeric() || self == Ty::BOOL
+        self.is_numeric() || self == Ty::BOOL || self.is_enum()
+    }
+
+    pub fn is_enum(self) -> bool {
+        self.by == By::Value && matches!(self.base, Base::Enum(_))
+    }
+
+    /// Whether this is a `soa` itself, and not a borrow of one.
+    pub fn is_soa(self) -> bool {
+        self.by == By::Value && matches!(self.base, Base::Soa { .. })
     }
 
     /// Whether this is a `str`, a struct with one somewhere inside, or a borrow of either.
@@ -102,6 +118,8 @@ impl Ty {
 #[derive(Debug)]
 pub struct TypedModule<'src> {
     pub structs: Vec<StructDef<'src>>,
+    /// The names of the variants.
+    pub enums: Vec<Vec<&'src str>>,
     pub constants: Vec<Rc<Constant<'src>>>,
     pub functions: Vec<TypedFunction<'src>>,
     /// What the `extern` functions need the linker to add.
@@ -223,18 +241,25 @@ impl TypedStmt {
 
     /// Whether this or something inside is `wanted`, or calls one of the `marked` functions.
     fn reaches(&self, wanted: fn(&TypedStmt) -> bool, marked: &[bool]) -> bool {
-        let expr = |e: &TypedExpr| e.calls(marked);
-        let any = |stmts: &[TypedStmt]| stmts.iter().any(|s| s.reaches(wanted, marked));
-        if wanted(self) {
+        self.any(&mut |s| wanted(s), &mut |e| matches!(e.kind, TypedExprKind::Call(id, _) if marked[id]))
+    }
+
+    /// Whether `stmt` or `expr` holds for something in here. Both stop at the first one that does.
+    pub fn any(&self, stmt: &mut dyn FnMut(&TypedStmt) -> bool, expr: &mut dyn FnMut(&TypedExpr) -> bool) -> bool {
+        if stmt(self) {
             return true;
         }
         match self {
-            TypedStmt::Let { value, .. } | TypedStmt::Expr(value) => expr(value),
-            TypedStmt::Assign { target, value, .. } => expr(value) || target.calls(marked),
-            TypedStmt::Return(value) => value.as_ref().is_some_and(expr),
-            TypedStmt::If { cond, then, otherwise } => expr(cond) || any(then) || any(otherwise),
-            TypedStmt::While { cond, body } => expr(cond) || any(body),
-            TypedStmt::For { start, end, body, .. } => expr(start) || expr(end) || any(body),
+            TypedStmt::Let { value, .. } | TypedStmt::Expr(value) => value.any(expr),
+            TypedStmt::Assign { target, value, .. } => value.any(expr) || target.any(expr),
+            TypedStmt::Return(value) => value.as_ref().is_some_and(|value| value.any(expr)),
+            TypedStmt::If { cond, then, otherwise } => {
+                cond.any(expr) || then.iter().chain(otherwise).any(|s| s.any(stmt, expr))
+            }
+            TypedStmt::While { cond, body } => cond.any(expr) || body.iter().any(|s| s.any(stmt, expr)),
+            TypedStmt::For { start, end, body, .. } => {
+                start.any(expr) || end.any(expr) || body.iter().any(|s| s.any(stmt, expr))
+            }
             TypedStmt::Break | TypedStmt::Continue => false,
         }
     }
@@ -246,20 +271,24 @@ pub fn is_slow_cast(from: Ty, to: Ty) -> bool {
 }
 
 impl TypedExpr {
-    fn calls(&self, marked: &[bool]) -> bool {
-        let expr = |e: &TypedExpr| e.calls(marked);
+    /// Whether `test` holds for this or for something inside.
+    pub fn any(&self, test: &mut dyn FnMut(&TypedExpr) -> bool) -> bool {
+        if test(self) {
+            return true;
+        }
         match &self.kind {
-            TypedExprKind::Call(id, args) => marked[*id] || args.iter().any(expr),
-            TypedExprKind::Load(place) | TypedExprKind::Borrow(place) | TypedExprKind::SoaLen(place) => {
-                place.calls(marked)
-            }
-            TypedExprKind::Unary(_, x) | TypedExprKind::Cast(x) | TypedExprKind::FieldOf(x, _) => expr(x),
-            TypedExprKind::Binary(_, l, r) => expr(l) || expr(r),
-            TypedExprKind::Math(_, args) | TypedExprKind::Print(args) => args.iter().any(expr),
-            TypedExprKind::PrintTo(to, args) => expr(to) || args.iter().any(expr),
-            TypedExprKind::If(parts) => parts.iter().any(expr),
-            TypedExprKind::Soa(len) => len.as_ref().is_some_and(|len| expr(len)),
-            TypedExprKind::Struct(fields) => fields.iter().any(|(_, value)| expr(value)),
+            TypedExprKind::Load(place) | TypedExprKind::Borrow(place) | TypedExprKind::SoaLen(place) => place.any(test),
+            TypedExprKind::Unary(_, x) | TypedExprKind::Cast(x) | TypedExprKind::FieldOf(x, _) => x.any(test),
+            TypedExprKind::Binary(_, l, r) => l.any(test) || r.any(test),
+            TypedExprKind::Call(_, args)
+            | TypedExprKind::Math(_, args)
+            | TypedExprKind::Print(args)
+            | TypedExprKind::Builtin(_, args) => args.iter().any(|arg| arg.any(test)),
+            TypedExprKind::PrintTo(to, args) => to.any(test) || args.iter().any(|arg| arg.any(test)),
+            TypedExprKind::If(parts) => parts.iter().any(|part| part.any(test)),
+            TypedExprKind::With(_, parts) => parts.iter().any(|part| part.any(test)),
+            TypedExprKind::Soa(len) => len.as_ref().is_some_and(|len| len.any(test)),
+            TypedExprKind::Struct(fields) => fields.iter().any(|(_, value)| value.any(test)),
             TypedExprKind::Int(_)
             | TypedExprKind::Float(_)
             | TypedExprKind::Bool(_)
@@ -270,9 +299,9 @@ impl TypedExpr {
 }
 
 impl Place {
-    fn calls(&self, marked: &[bool]) -> bool {
+    fn any(&self, test: &mut dyn FnMut(&TypedExpr) -> bool) -> bool {
         self.path.iter().any(|step| match step {
-            Step::Element(index) | Step::Column { index, .. } => index.calls(marked),
+            Step::Element(index) | Step::Column { index, .. } => index.any(test),
             Step::Deref | Step::Field(_) => false,
         })
     }
@@ -320,12 +349,59 @@ pub enum TypedExprKind {
     Print(Vec<TypedExpr>),
     /// Built in: writes the same text to a borrowed `soa` of bytes instead. Returns how many bytes that took.
     PrintTo(Box<TypedExpr>, Vec<TypedExpr>),
+    Builtin(Builtin, Vec<TypedExpr>),
     /// Condition, and a value for each case. Only one of them is worked out.
     If(Box<[TypedExpr; 3]>),
+    /// Stores the first value in the variable, for use in the second one, which is the result.
+    With(LocalId, Box<[TypedExpr; 2]>),
     /// Every field once, in the order written.
     Struct(Vec<(usize, TypedExpr)>),
     /// Field of a struct value that is not stored anywhere, such as `f().x`.
     FieldOf(Box<TypedExpr>, usize),
+}
+
+/// What works on growing `soa`s, on text and on files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Builtin {
+    /// A `&mut soa[T; ..]`, and what the name says.
+    Push,
+    Pop,
+    Resize,
+    /// Adds all elements of another `soa`.
+    Append,
+    /// A borrowed `soa`, the start and maybe the end of the part to borrow.
+    Slice,
+    /// A `str` as a `&soa[u8]`, its length, and one byte of it.
+    Bytes,
+    Length,
+    Byte,
+    /// The name of an enum's variant.
+    Name,
+    ReadFile,
+    WriteFile,
+    FileExists,
+    ReadLine,
+    Argument,
+    ArgumentCount,
+}
+
+impl Builtin {
+    /// Those that are called like a function, and how many arguments they take.
+    pub fn from_name(name: &str) -> Option<(Builtin, usize)> {
+        Some(match name {
+            "push" => (Builtin::Push, 2),
+            "pop" => (Builtin::Pop, 1),
+            "resize" => (Builtin::Resize, 2),
+            "append" => (Builtin::Append, 2),
+            "read_file" => (Builtin::ReadFile, 1),
+            "write_file" => (Builtin::WriteFile, 2),
+            "file_exists" => (Builtin::FileExists, 1),
+            "read_line" => (Builtin::ReadLine, 1),
+            "arg" => (Builtin::Argument, 1),
+            "arg_count" => (Builtin::ArgumentCount, 0),
+            _ => return None,
+        })
+    }
 }
 
 /// Built-in functions.

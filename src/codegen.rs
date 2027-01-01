@@ -3,6 +3,9 @@
 //! Layout: every field of a `soa` is its own 64-byte aligned heap buffer. A borrowed `soa` is passed as one `noalias`
 //! pointer per column plus the length, so LLVM never has to prove that two columns are separate.
 //!
+//! A `soa` that grows has its length, the length it has room for and its column pointers in a header on the stack. Any
+//! statement that does not change the length reads those once, and then works with the columns like with any others.
+//!
 //! Every operation is defined: integers wrap, shift amounts wrap at the bit width, float-to-integer casts saturate,
 //! and a bad index or an integer division by zero stops the program. The one exception is an index inside `simd for`,
 //! which is not checked on the CPU.
@@ -16,6 +19,7 @@
 //! into PTX. While the program runs, `runtime/gpu.ll` decides which of the two is used. It also leaves columns on the
 //! card. Functions that can start such a loop therefore call `apx.gpu.host` before they use one, see `Writer::touch`.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write;
 use std::rc::Rc;
@@ -29,7 +33,7 @@ use crate::source::Source;
 /// What differs between operating systems. LLVM drops the parts that a program does not use.
 const SYSTEM: &str = if cfg!(windows) { include_str!("runtime/windows.ll") } else { include_str!("runtime/linux.ll") };
 
-/// How lines end in what a program prints.
+/// How the lines of a `print` end.
 const NEW_LINE: &str = if cfg!(windows) { "\r\n" } else { "\n" };
 
 // Functions are named `@apx.<name>`. The second dot keeps these helpers apart from any name a program can use.
@@ -38,6 +42,7 @@ declare void @exit(i32) noreturn
 declare i32 @atexit(ptr)
 declare noalias ptr @calloc(i64, i64)
 declare void @free(ptr)
+declare i32 @memcmp(ptr, ptr, i64)
 declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
 
 @apx.rt.true = private constant [5 x i8] c"true\00"
@@ -85,13 +90,109 @@ some:
   ret ptr %buffer
 }
 
+; A `soa` that never grew has no buffers.
 define internal void @apx.rt.free(ptr %buffer) noinline {
+  %none = icmp eq ptr %buffer, null
+  br i1 %none, label %end, label %some
+some:
   %header = getelementptr inbounds i8, ptr %buffer, i64 -8
   %raw = load ptr, ptr %header, align 8
   call void @free(ptr %raw)
+  br label %end
+end:
   ret void
 }
+
+; A `str` never changes, so LLVM may remember its length instead of asking again in every pass of a loop.
+define internal i64 @apx.rt.length(ptr %text) noinline nounwind willreturn speculatable memory(none) {
+  %bytes = call i64 @strlen(ptr %text)
+  ret i64 %bytes
+}
+
+define internal i1 @apx.rt.same(ptr %a, i64 %a.bytes, ptr %b, i64 %b.bytes) {
+entry:
+  %fits = icmp eq i64 %a.bytes, %b.bytes
+  br i1 %fits, label %look, label %end
+look:
+  %order = call i32 @memcmp(ptr %a, ptr %b, i64 %a.bytes)
+  %none = icmp eq i32 %order, 0
+  br label %end
+end:
+  %same = phi i1 [ false, %entry ], [ %none, %look ]
+  ret i1 %same
+}
 "#;
+
+/// What makes a `soa` of one kind of element longer or shorter.
+fn list_functions(module: &TypedModule, id: StructId) -> String {
+    let name = module.structs[id].name;
+    let [mut grow, mut clear] = [String::new(), String::new()];
+    for (i, field) in module.structs[id].fields.iter().enumerate() {
+        let (at, size) = (16 + 8 * i, align(module, field.ty));
+        // Nine cache lines apart, as in `Writer::let_stmt`.
+        let stagger = i * 9 % 64 * 64;
+        write!(
+            grow,
+            "  %at.{i} = getelementptr inbounds i8, ptr %list, i64 {at}
+  %old.{i} = load ptr, ptr %at.{i}
+  %bytes.{i} = mul i64 %room, {size}
+  %new.{i} = call ptr @apx.rt.alloc(i64 %bytes.{i}, i64 {stagger})
+  %used.{i} = mul i64 %len, {size}
+  call void @llvm.memcpy.p0.p0.i64(ptr %new.{i}, ptr %old.{i}, i64 %used.{i}, i1 false)
+  call void @apx.rt.free(ptr %old.{i})
+  store ptr %new.{i}, ptr %at.{i}
+"
+        )
+        .unwrap();
+        write!(
+            clear,
+            "  %at.{i} = getelementptr inbounds i8, ptr %list, i64 {at}
+  %column.{i} = load ptr, ptr %at.{i}
+  %used.{i} = mul i64 %len, {size}
+  %from.{i} = getelementptr inbounds i8, ptr %column.{i}, i64 %used.{i}
+  %bytes.{i} = mul i64 %more, {size}
+  call void @llvm.memset.p0.i64(ptr %from.{i}, i8 0, i64 %bytes.{i}, i1 false)
+"
+        )
+        .unwrap();
+    }
+    format!(
+        "
+; Makes room for at least `%least` elements, and for twice as many as before.
+define internal void @apx.rt.grow.{name}(ptr %list, i64 %least) cold noinline {{
+  %len = load i64, ptr %list
+  %room.at = getelementptr inbounds i8, ptr %list, i64 8
+  %old = load i64, ptr %room.at
+  %twice = shl i64 %old, 1
+  %some = call i64 @llvm.umax.i64(i64 %twice, i64 16)
+  %room = call i64 @llvm.umax.i64(i64 %some, i64 %least)
+  store i64 %room, ptr %room.at
+{grow}  ret void
+}}
+
+; New elements are all zero, also where something was before.
+define internal void @apx.rt.resize.{name}(ptr %list, i64 %count) noinline {{
+  %len = load i64, ptr %list
+  %room.at = getelementptr inbounds i8, ptr %list, i64 8
+  %room = load i64, ptr %room.at
+  %fits = icmp ule i64 %count, %room
+  br i1 %fits, label %ready, label %grow
+grow:
+  call void @apx.rt.grow.{name}(ptr %list, i64 %count)
+  br label %ready
+ready:
+  %longer = icmp ugt i64 %count, %len
+  br i1 %longer, label %clear, label %end
+clear:
+  %more = sub i64 %count, %len
+{clear}  br label %end
+end:
+  store i64 %count, ptr %list
+  ret void
+}}
+"
+    )
+}
 
 /// The thread pool, only included in programs with a `parallel for`.
 ///
@@ -416,8 +517,8 @@ pub fn generate(module: &TypedModule, path: &str, source: &Source) -> Code {
     let functions = &module.functions;
     output.starters = reaching(functions, TypedStmt::starts_gpu);
     output.loopers = reaching(functions, TypedStmt::has_loop);
-    // A function that returns a `soa` only ever runs inside the compiler.
-    for f in module.functions.iter().filter(|f| !f.external && !matches!(f.ret.base, Base::Soa { .. })) {
+    // A function that returns a `soa` with a fixed length only ever runs inside the compiler.
+    for f in module.functions.iter().filter(|f| !f.external && !matches!(f.ret.base, Base::Soa { grows: false, .. })) {
         Writer::new(module, f, &mut output).function();
     }
     let mut gpu = output.gpu.take();
@@ -439,6 +540,13 @@ pub fn generate(module: &TypedModule, path: &str, source: &Source) -> Code {
     out += SYSTEM;
     out += RUNTIME;
     out += include_str!("runtime/print.ll");
+    if output.uses_bytes {
+        out += include_str!("runtime/bytes.ll");
+        output.lists.extend(module.structs.iter().position(|s| s.name == "u8"));
+    }
+    for &id in &output.lists {
+        out += &list_functions(module, id);
+    }
     if output.uses_math {
         // LLVM would drop the unused functions before it gets to the loops.
         out += include_str!("runtime/math.ll");
@@ -461,8 +569,11 @@ pub fn generate(module: &TypedModule, path: &str, source: &Source) -> Code {
     out += &output.texts;
     out += &output.functions;
     if let Some(main) = module.functions.iter().find(|f| f.name == "main") {
-        out += "\ndefine i32 @main() {\n";
-        if output.strings.keys().any(|text| !text.is_ascii()) {
+        out += "\ndefine i32 @main(i32 %count, ptr %args) {\n";
+        if output.uses_args {
+            out += "  call void @apx.os.args(i32 %count, ptr %args)\n";
+        }
+        if output.uses_bytes || output.strings.keys().any(|text| !text.is_ascii()) {
             out += "  call void @apx.os.utf8()\n";
         }
         // The first one runs last, so this also writes what the program prints when C stops it, or calls it at the end.
@@ -724,13 +835,17 @@ fn value_type(module: &TypedModule, ty: Ty) -> String {
     match ty.base {
         Base::Nothing => "void".into(),
         Base::U8 => "i8".into(),
-        Base::I32 => "i32".into(),
+        Base::I32 | Base::Enum(_) => "i32".into(),
         Base::I64 | Base::Usize => "i64".into(),
         Base::F32 => "float".into(),
         Base::F64 => "double".into(),
         Base::Bool => "i1".into(),
         Base::Str => "ptr".into(),
         Base::Struct(id) => format!("%{}", module.structs[id].name),
+        // Its length, the length it has room for, and its columns.
+        Base::Soa { element, grows: true, .. } => {
+            format!("{{ i64, i64, [{} x ptr] }}", module.structs[element].fields.len())
+        }
         Base::Soa { .. } => unreachable!("a `soa` is only handled through its columns"),
     }
 }
@@ -750,7 +865,7 @@ fn align(module: &TypedModule, ty: Ty) -> u64 {
     match ty.base {
         _ if ty.by != By::Value => 8,
         Base::U8 | Base::Bool | Base::Nothing => 1,
-        Base::I32 | Base::F32 => 4,
+        Base::I32 | Base::F32 | Base::Enum(_) => 4,
         Base::Struct(id) => module.structs[id].fields.iter().map(|f| align(module, f.ty)).max().unwrap_or(1),
         _ => 8,
     }
@@ -791,6 +906,13 @@ struct Output<'m> {
     strings: HashMap<Rc<str>, String>,
     functions: String,
     next_parallel: usize,
+    /// The elements of `soa`s that grow.
+    lists: BTreeSet<StructId>,
+    /// Calls something from `runtime/bytes.ll`, or needs the program's arguments.
+    uses_bytes: bool,
+    uses_args: bool,
+    /// Which enums have a table with the names of their variants.
+    named: BTreeSet<EnumId>,
     /// Calls something from `runtime/math.ll`.
     uses_math: bool,
     /// Metadata of the vectorized loops.
@@ -817,6 +939,10 @@ impl<'m> Output<'m> {
             strings: HashMap::new(),
             functions: String::new(),
             next_parallel: 0,
+            lists: BTreeSet::new(),
+            uses_bytes: false,
+            uses_args: false,
+            named: BTreeSet::new(),
             uses_math: false,
             loops: String::new(),
             next_loop: 2,
@@ -842,10 +968,20 @@ impl<'m> Output<'m> {
         let next = self.strings.len();
         let name = self.strings.entry(text.clone()).or_insert_with(|| {
             let name = format!("@apx.string.{next}");
-            self.texts += &text_constant(&name, &text.replace('\n', NEW_LINE));
+            self.texts += &text_constant(&name, text);
             name
         });
         name.clone()
+    }
+
+    /// The constant with the names of all variants, in order.
+    fn names(&mut self, id: EnumId, variants: &[&str]) -> String {
+        let name = format!("@apx.enum.{id}");
+        if self.named.insert(id) {
+            let names: Vec<_> = variants.iter().map(|v| format!("ptr {}", self.string(&(*v).into()))).collect();
+            writeln!(self.texts, "{name} = private constant [{} x ptr] [{}]", names.len(), names.join(", ")).unwrap();
+        }
+        name
     }
 }
 
@@ -858,6 +994,16 @@ enum Slot {
     Pointer(String),
     /// A `soa` or a borrow of one.
     Columns { columns: Vec<String>, len: String },
+    /// The header of a `soa` that grows, or a `&mut` borrow of one.
+    List { header: String, element: StructId },
+}
+
+/// Something to free at the end of a block.
+#[derive(Clone)]
+enum Owned {
+    Column(String),
+    /// Whatever columns it has by then.
+    List(LocalId),
 }
 
 /// Labels that `continue` and `break` go to, and how many blocks of `owned` stay alive there.
@@ -893,8 +1039,8 @@ struct Writer<'w, 'm> {
     block: String,
     /// The current block has ended, so whatever follows cannot be reached.
     terminated: bool,
-    /// Buffers to free, for each enclosing block.
-    owned: Vec<Vec<String>>,
+    /// What to free, for each enclosing block.
+    owned: Vec<Vec<Owned>>,
     /// How many buffers this function has allocated so far.
     buffers: usize,
     /// Bytes for `soa`s on the stack so far.
@@ -915,6 +1061,8 @@ struct Writer<'w, 'm> {
     tracked: bool,
     /// Columns that the current statement uses, and whether it changes them. `None` if it may start a `gpu for`.
     touched: Option<BTreeMap<String, bool>>,
+    /// Columns read from a header in the middle of a statement, if `tracked`. Too late to copy them before it starts.
+    late: BTreeSet<String>,
 }
 
 impl<'w, 'm> Writer<'w, 'm> {
@@ -941,6 +1089,7 @@ impl<'w, 'm> Writer<'w, 'm> {
             written: BTreeSet::new(),
             tracked: false,
             touched: None,
+            late: BTreeSet::new(),
         }
     }
 
@@ -1014,6 +1163,12 @@ impl<'w, 'm> Writer<'w, 'm> {
         self.tracked = !self.output.device && self.output.starters[id];
         let mut params = Vec::new();
         for (id, param) in f.params.iter().enumerate() {
+            if let Base::Soa { element, grows: true, .. } = f.locals[id].ty.base {
+                let header = self.local_name(id);
+                params.push(format!("ptr noalias align 8 {header}"));
+                self.slots.insert(id, Slot::List { header, element });
+                continue;
+            }
             let noalias = if param.noalias { " noalias" } else { "" };
             // `apx.gpu.host` writes to columns that the program itself only reads.
             let readonly = if param.readonly && !self.tracked { " readonly" } else { "" };
@@ -1050,13 +1205,18 @@ impl<'w, 'm> Writer<'w, 'm> {
         (columns, format!("%len.{}.{id}", self.function.locals[id].name))
     }
 
-    /// Declares a local that arrives as a parameter, or for a `soa` as several. `attributes` are for pointers.
+    /// Declares a local that arrives as a parameter, or for a `soa` as several. `attributes` are for pointers. Apart from
+    /// `function`, nothing makes a `soa` longer that comes from outside.
     fn param(&mut self, id: LocalId, attributes: &str) -> Vec<String> {
         let ty = self.function.locals[id].ty;
         let name = self.local_name(id);
         if let Base::Soa { element, .. } = ty.base {
             let (columns, len) = self.column_names(id, element);
-            let mut params: Vec<_> = columns.iter().map(|c| format!("ptr{attributes} align 64 {c}")).collect();
+            // It may be a part of another one, which can start anywhere.
+            let fields = columns.iter().zip(&self.module.structs[element].fields);
+            let column =
+                |(c, f): (&String, &FieldDef)| format!("ptr{attributes} align {} {c}", align(self.module, f.ty));
+            let mut params: Vec<_> = fields.map(column).collect();
             params.push(format!("i64 {len}"));
             self.slots.insert(id, Slot::Columns { columns, len });
             return params;
@@ -1072,7 +1232,8 @@ impl<'w, 'm> Writer<'w, 'm> {
 
     /// Types and values that make the local available in another function that declares it with `param`.
     fn pass(&mut self, id: LocalId) -> Vec<(String, String)> {
-        match self.slot(id) {
+        match self.flat_slot(id) {
+            Slot::List { .. } => unreachable!("`flat_slot` reads it"),
             Slot::Columns { columns, len } => {
                 let columns = columns.into_iter().map(|column| ("ptr".into(), column));
                 columns.chain([("i64".into(), len)]).collect()
@@ -1103,7 +1264,7 @@ impl<'w, 'm> Writer<'w, 'm> {
         let constant = &*self.module.constants[constant_id];
         let name = constant_name(constant_id, constant);
         match constant.ty.base {
-            Base::Soa { element, len: Some(len) } => {
+            Base::Soa { element, len: Some(len), .. } => {
                 let fields = &self.module.structs[element].fields;
                 let columns = fields.iter().map(|f| format!("{name}.{}", f.name)).collect();
                 Slot::Columns { columns, len: len.to_string() }
@@ -1112,27 +1273,93 @@ impl<'w, 'm> Writer<'w, 'm> {
         }
     }
 
+    /// The same, but with the columns of a `soa` that grows as they are now.
+    fn flat_slot(&mut self, id: LocalId) -> Slot {
+        match self.slot(id) {
+            Slot::List { header, element } => {
+                let (columns, len) = self.read_list(&header, element);
+                Slot::Columns { columns, len }
+            }
+            slot => slot,
+        }
+    }
+
+    fn read_list(&mut self, header: &str, element: StructId) -> (Vec<String>, String) {
+        let len = self.load(header, Ty::USIZE);
+        let columns = (0..self.module.structs[element].fields.len()).map(|field| {
+            let at = self.value(&format!("getelementptr inbounds i8, ptr {header}, i64 {}", 16 + 8 * field));
+            self.value(&format!("load ptr, ptr {at}, align 8"))
+        });
+        (columns.collect(), len)
+    }
+
+    /// For a statement that uses a `soa` that grows, but does not change its length now: reads its header once. Returns
+    /// the slots to put back after the statement.
+    fn read_lists(&mut self, s: &TypedStmt) -> Vec<(LocalId, Slot)> {
+        if !self.slots.values().any(|slot| matches!(slot, Slot::List { .. })) {
+            return Vec::new();
+        }
+        let (used, changed) = (RefCell::new(BTreeSet::new()), RefCell::new(BTreeSet::new()));
+        let mut target = |s: &TypedStmt| {
+            if let TypedStmt::Assign { target, .. } = s {
+                used.borrow_mut().insert(target.root);
+            }
+            false
+        };
+        let mut expr = |e: &TypedExpr| {
+            if let TypedExprKind::Load(place) | TypedExprKind::Borrow(place) | TypedExprKind::SoaLen(place) = &e.kind {
+                used.borrow_mut().insert(place.root);
+                if let Base::Soa { grows: true, .. } = e.ty.base {
+                    changed.borrow_mut().insert(place.root);
+                }
+            }
+            false
+        };
+        s.any(&mut target, &mut expr);
+        let mut before = Vec::new();
+        for &id in used.borrow().difference(&changed.borrow()) {
+            if let Some(slot @ Slot::List { .. }) = self.slots.get(&id).cloned() {
+                let columns = self.flat_slot(id);
+                self.slots.insert(id, columns);
+                before.push((id, slot));
+            }
+        }
+        before
+    }
+
     fn stmts(&mut self, stmts: &[TypedStmt]) {
         self.owned.push(Vec::new());
         for s in stmts {
             if self.terminated {
                 break;
             }
+            let lists = self.read_lists(s);
             self.synced_stmt(s);
+            self.slots.extend(lists);
         }
         if !self.terminated {
-            self.free_down_to(self.owned.len() - 1);
+            self.free_down_to(self.owned.len() - 1, None);
         }
         self.owned.pop();
     }
 
-    /// Frees the buffers of every block deeper than `depth`, for the path being written.
-    fn free_down_to(&mut self, depth: usize) {
-        for buffer in self.owned[depth..].concat().iter().rev() {
-            if self.tracked {
-                self.line(&format!("call void @apx.gpu.forget(ptr {buffer})"));
+    /// Frees what every block deeper than `depth` owns, for the path being written. Apart from the `soa` that is returned.
+    fn free_down_to(&mut self, depth: usize, returned: Option<LocalId>) {
+        for owned in self.owned[depth..].concat().into_iter().rev() {
+            let columns = match owned {
+                Owned::Column(column) => vec![column],
+                Owned::List(id) if returned == Some(id) => continue,
+                Owned::List(id) => match self.flat_slot(id) {
+                    Slot::Columns { columns, .. } => columns,
+                    _ => unreachable!("a `soa` has columns"),
+                },
+            };
+            for column in columns {
+                if self.tracked {
+                    self.line(&format!("call void @apx.gpu.forget(ptr {column})"));
+                }
+                self.line(&format!("call void @apx.rt.free(ptr {column})"));
             }
-            self.line(&format!("call void @apx.rt.free(ptr {buffer})"));
         }
     }
 
@@ -1174,8 +1401,8 @@ impl<'w, 'm> Writer<'w, 'm> {
             return;
         }
         match &mut self.touched {
-            Some(touched) => *touched.entry(column.into()).or_default() |= write,
-            None => self.line(&format!("call void @apx.gpu.host(ptr {column}, i1 {write})")),
+            Some(touched) if !self.late.contains(column) => *touched.entry(column.into()).or_default() |= write,
+            _ => self.line(&format!("call void @apx.gpu.host(ptr {column}, i1 {write})")),
         }
     }
 
@@ -1190,8 +1417,12 @@ impl<'w, 'm> Writer<'w, 'm> {
                 }
             }
             TypedStmt::Return(value) => {
+                let returned = value.as_ref().filter(|e| e.ty.is_soa()).and_then(|e| match &e.kind {
+                    TypedExprKind::Load(place) => Some(place.root),
+                    _ => None,
+                });
                 let value = value.as_ref().map(|e| format!("{} {}", self.value_type(e.ty), self.expr(e)));
-                self.free_down_to(0);
+                self.free_down_to(0, returned);
                 self.line(&format!("ret {}", value.as_deref().unwrap_or("void")));
                 self.terminated = true;
             }
@@ -1248,19 +1479,35 @@ impl<'w, 'm> Writer<'w, 'm> {
                 let jump = self.jumps.last().expect("sema only allows this inside a loop");
                 let (depth, label) = (jump.depth, if matches!(s, TypedStmt::Break) { &jump.end } else { &jump.next });
                 let label = label.clone();
-                self.free_down_to(depth);
+                self.free_down_to(depth, None);
                 self.jump(&label);
             }
         }
     }
 
     fn let_stmt(&mut self, local: LocalId, value: &TypedExpr) {
-        if matches!(value.kind, TypedExprKind::Soa(_)) {
-            // In a copy of the loop, its columns would get the same names again.
+        if let Base::Soa { grows, .. } = value.ty.base
+            && (grows || !matches!(value.kind, TypedExprKind::Borrow(_)))
+        {
+            // Its length is not known before the loop, and in a copy of the loop its columns would get the same names.
             self.ahead = None;
         }
         match (&value.kind, value.ty) {
-            (TypedExprKind::Soa(_), Ty { base: Base::Soa { element, len: Some(n) }, .. }) if self.output.device => {
+            (kind, Ty { base: Base::Soa { element, grows: true, .. }, by: By::Value }) => {
+                let new = matches!(kind, TypedExprKind::Soa(_));
+                let whole = if new { "zeroinitializer".into() } else { self.expr(value) };
+                let header = self.local_name(local);
+                let ty = self.value_type(value.ty);
+                self.alloca(&header, &ty, 8);
+                self.line(&format!("store {ty} {whole}, ptr {header}, align 8"));
+                self.owned.last_mut().expect("inside a block").push(Owned::List(local));
+                self.slots.insert(local, Slot::List { header, element });
+            }
+            (TypedExprKind::Borrow(place), Ty { base: Base::Soa { grows: true, .. }, .. }) => {
+                let slot = self.slot(place.root);
+                self.slots.insert(local, slot);
+            }
+            (TypedExprKind::Soa(_), Ty { base: Base::Soa { element, len: Some(n), .. }, .. }) if self.output.device => {
                 let (columns, _) = self.column_names(local, element);
                 let sizes: Vec<_> =
                     (0..columns.len()).map(|field| align(self.module, self.field_type(element, field))).collect();
@@ -1278,7 +1525,7 @@ impl<'w, 'm> Writer<'w, 'm> {
                 }
                 self.slots.insert(local, Slot::Columns { columns, len: n.to_string() });
             }
-            (TypedExprKind::Soa(_), Ty { base: Base::Soa { element, len: Some(n) }, .. })
+            (TypedExprKind::Soa(_), Ty { base: Base::Soa { element, len: Some(n), .. }, .. })
                 if self.on_stack(element, n) =>
             {
                 let (columns, _) = self.column_names(local, element);
@@ -1289,7 +1536,7 @@ impl<'w, 'm> Writer<'w, 'm> {
                 }
                 self.slots.insert(local, Slot::Columns { columns, len: n.to_string() });
             }
-            (TypedExprKind::Soa(from), Ty { base: Base::Soa { element, len }, .. }) => {
+            (TypedExprKind::Soa(from), Ty { base: Base::Soa { element, len, .. }, .. }) => {
                 let count = from.as_ref().map(|from| {
                     let count = self.expr(from);
                     // The same limit as for constants.
@@ -1311,12 +1558,12 @@ impl<'w, 'm> Writer<'w, 'm> {
                         "{column} = call noalias align 64 ptr @apx.rt.alloc(i64 {bytes}, i64 {stagger})"
                     ));
                 }
-                self.owned.last_mut().expect("inside a block").extend(columns.iter().cloned());
+                self.owned.last_mut().expect("inside a block").extend(columns.iter().cloned().map(Owned::Column));
                 let len = count.or(len.map(|n| n.to_string())).expect("the length is in one of the two");
                 self.slots.insert(local, Slot::Columns { columns, len });
             }
-            (TypedExprKind::Borrow(place), Ty { base: Base::Soa { .. }, .. }) => {
-                let (columns, len) = self.columns(place);
+            (_, Ty { base: Base::Soa { .. }, .. }) => {
+                let (columns, len) = self.borrowed(value);
                 self.slots.insert(local, Slot::Columns { columns, len });
             }
             (_, ty) => {
@@ -1370,20 +1617,7 @@ impl<'w, 'm> Writer<'w, 'm> {
             let (columns, index) = self.element(target, index);
             columns.iter().for_each(|column| self.touch(column, true));
             self.written.extend((0..columns.len()).map(|field| (target.root, field)));
-            let Base::Struct(id) = target.ty.base else { unreachable!() };
-            for (field, column) in columns.iter().enumerate() {
-                let ty = self.field_type(id, field);
-                let part = self.value(&format!("extractvalue {} {new}, {field}", self.value_type(target.ty)));
-                let at =
-                    self.value(&format!("getelementptr inbounds {}, ptr {column}, i64 {index}", self.memory_type(ty)));
-                // Struct values hold fields in their memory form already.
-                self.line(&format!(
-                    "store {} {part}, ptr {at}, align {}",
-                    self.memory_type(ty),
-                    align(self.module, ty)
-                ));
-            }
-            return;
+            return self.store_element(&columns, &index, target.ty, &new);
         }
         let address = self.address(target, true);
         let new = match op {
@@ -1756,7 +1990,8 @@ impl<'w, 'm> Writer<'w, 'm> {
         };
         for id in used {
             let ty = f.locals[id].ty;
-            match self.slot(id) {
+            match self.flat_slot(id) {
+                Slot::List { .. } => unreachable!("`flat_slot` reads it"),
                 Slot::Columns { columns, len } => {
                     let Base::Soa { element, .. } = ty.base else { unreachable!("only a `soa` has columns") };
                     for (field, column) in columns.into_iter().enumerate() {
@@ -1960,17 +2195,141 @@ impl<'w, 'm> Writer<'w, 'm> {
     }
 
     /// Column pointers and length of a `soa` place.
-    fn columns(&self, place: &Place) -> (Vec<String>, String) {
+    fn columns(&mut self, place: &Place) -> (Vec<String>, String) {
         match self.slot(place.root) {
             Slot::Columns { columns, len } => (columns, len),
+            Slot::List { header, element } => {
+                let (columns, len) = self.read_list(&header, element);
+                if self.tracked {
+                    self.late.extend(columns.iter().cloned());
+                }
+                (columns, len)
+            }
             _ => unreachable!("a `soa` cannot be inside anything else"),
+        }
+    }
+
+    /// The same for anything that borrows a `soa`.
+    fn borrowed(&mut self, e: &TypedExpr) -> (Vec<String>, String) {
+        match &e.kind {
+            TypedExprKind::Borrow(place) => self.columns(place),
+            TypedExprKind::Builtin(Builtin::Bytes, args) => {
+                let text = self.expr(&args[0]);
+                let len = self.length(&args[0], &text);
+                (vec![text], len)
+            }
+            TypedExprKind::Builtin(Builtin::Slice, args) => {
+                let start = self.expr(&args[1]);
+                let end = args.get(2).map(|end| (self.expr(end), end.span));
+                let (columns, len) = self.borrowed(&args[0]);
+                // `runtime/gpu.ll` only knows the whole columns. No loop there can change them as long as this borrow lasts.
+                columns.iter().for_each(|column| self.touch(column, e.ty.by == By::Mut));
+                let end = match end {
+                    Some((end, span)) => {
+                        let ok = self.value(&format!("icmp ule i64 {end}, {len}"));
+                        self.require(&ok, "this part ends at %llu, but the length is %llu", [&end, &len], span);
+                        end
+                    }
+                    None => len,
+                };
+                let ok = self.value(&format!("icmp ule i64 {start}, {end}"));
+                let message = "this part starts at %llu, which is after its end at %llu";
+                self.require(&ok, message, [&start, &end], args[1].span);
+                let Base::Soa { element, .. } = e.ty.base else { unreachable!("sema checked this") };
+                let part = columns.iter().enumerate().map(|(field, column)| {
+                    let ty = self.memory_type(self.field_type(element, field));
+                    self.value(&format!("getelementptr inbounds {ty}, ptr {column}, i64 {start}"))
+                });
+                (part.collect(), self.value(&format!("sub i64 {end}, {start}")))
+            }
+            _ => unreachable!("nothing else borrows a `soa`"),
+        }
+    }
+
+    /// The length of a `str`, whose value is `text`.
+    fn length(&mut self, e: &TypedExpr, text: &str) -> String {
+        match &e.kind {
+            TypedExprKind::Str(text) => text.len().to_string(),
+            _ => self.value(&format!("call i64 @apx.rt.length(ptr {text})")),
+        }
+    }
+
+    /// The header of a `soa` whose length is about to change, and what its elements are. `runtime/gpu.ll` knows columns by
+    /// their address and length, so none of them can stay on the card.
+    fn growing(&mut self, e: &TypedExpr) -> (String, StructId) {
+        let TypedExprKind::Borrow(place) = &e.kind else { unreachable!("sema only allows a borrow") };
+        let Slot::List { header, element } = self.slot(place.root) else { unreachable!("`read_lists` leaves it") };
+        // Looking ahead would need a length that stays the same.
+        self.ahead = None;
+        if self.tracked {
+            for column in self.read_list(&header, element).0 {
+                self.line(&format!("call void @apx.gpu.host(ptr {column}, i1 true)"));
+                self.line(&format!("call void @apx.gpu.forget(ptr {column})"));
+            }
+        }
+        self.output.lists.insert(element);
+        (header, element)
+    }
+
+    /// Makes sure that there is room for `more` elements. Returns the columns, the old and the new length.
+    fn make_room(&mut self, header: &str, element: StructId, more: &str) -> (Vec<String>, String, String) {
+        let len = self.load(header, Ty::USIZE);
+        let sum = self.value(&format!("add i64 {len}, {more}"));
+        let room = self.value(&format!("getelementptr inbounds i8, ptr {header}, i64 8"));
+        let room = self.load(&room, Ty::USIZE);
+        let fits = self.value(&format!("icmp ule i64 {sum}, {room}"));
+        let [grow, ready] = ["list.grow", "list.ready"].map(|name| self.new_label(name));
+        self.branch(&fits, &ready, &grow);
+        self.start_block(grow);
+        self.line(&format!("call void @apx.rt.grow.{}(ptr {header}, i64 {sum})", self.module.structs[element].name));
+        self.jump(&ready);
+        self.start_block(ready);
+        (self.read_list(header, element).0, len, sum)
+    }
+
+    /// Element `index` of a `soa` with these columns.
+    fn load_element(&mut self, columns: &[String], index: &str, ty: Ty) -> String {
+        let Base::Struct(id) = ty.base else {
+            let at = self.value(&format!(
+                "getelementptr inbounds {}, ptr {}, i64 {index}",
+                self.memory_type(ty),
+                columns[0]
+            ));
+            return self.load(&at, ty);
+        };
+        let name = self.value_type(ty);
+        let mut whole = "poison".to_string();
+        for (field, column) in columns.iter().enumerate() {
+            let ty = self.field_type(id, field);
+            let (memory, align) = (self.memory_type(ty), align(self.module, ty));
+            let at = self.value(&format!("getelementptr inbounds {memory}, ptr {column}, i64 {index}"));
+            let part = self.value(&format!("load {memory}, ptr {at}, align {align}"));
+            whole = self.value(&format!("insertvalue {name} {whole}, {memory} {part}, {field}"));
+        }
+        whole
+    }
+
+    fn store_element(&mut self, columns: &[String], index: &str, ty: Ty, value: &str) {
+        for (field, column) in columns.iter().enumerate() {
+            let (ty, part) = match ty.base {
+                // Struct values hold fields in their memory form already.
+                Base::Struct(id) => {
+                    let part = self.value(&format!("extractvalue {} {value}, {field}", self.value_type(ty)));
+                    (self.field_type(id, field), part)
+                }
+                _ => (ty, self.pack(ty, value)),
+            };
+            let memory = self.memory_type(ty);
+            let at = self.value(&format!("getelementptr inbounds {memory}, ptr {column}, i64 {index}"));
+            self.line(&format!("store {memory} {part}, ptr {at}, align {}", align(self.module, ty)));
         }
     }
 
     /// Column pointers and checked index for an element of a `soa`.
     fn element(&mut self, place: &Place, index: &TypedExpr) -> (Vec<String>, String) {
-        let (columns, len) = self.columns(place);
+        // First, because it can change the length.
         let at = self.expr(index);
+        let (columns, len) = self.columns(place);
         if !self.in_simd && !self.known.next().unwrap_or(false) {
             if let Some(ahead) = &mut self.ahead {
                 ahead.indexes.push((index.clone(), place.root, len.clone()));
@@ -2013,7 +2372,9 @@ impl<'w, 'm> Writer<'w, 'm> {
             let ty = self.memory_type(place.ty);
             return self.value(&format!("getelementptr inbounds {ty}, ptr {}, i64 {at}", columns[*field]));
         }
-        let (Slot::Stack(mut address) | Slot::Pointer(mut address)) = self.slot(place.root) else {
+        let (Slot::Stack(mut address) | Slot::Pointer(mut address) | Slot::List { header: mut address, .. }) =
+            self.slot(place.root)
+        else {
             unreachable!("handled through its columns")
         };
         let mut base = self.function.locals[place.root].ty.base;
@@ -2036,19 +2397,10 @@ impl<'w, 'm> Writer<'w, 'm> {
             TypedExprKind::Bool(b) => b.to_string(),
             TypedExprKind::Str(text) => self.output.string(text),
             TypedExprKind::Load(place) => match (place.path.last(), place.ty.base) {
-                (Some(Step::Element(index)), Base::Struct(id)) => {
+                (Some(Step::Element(index)), _) => {
                     let (columns, index) = self.element(place, index);
                     columns.iter().for_each(|column| self.touch(column, false));
-                    let name = self.value_type(place.ty);
-                    let mut whole = "poison".to_string();
-                    for (field, column) in columns.iter().enumerate() {
-                        let ty = self.field_type(id, field);
-                        let (memory, align) = (self.memory_type(ty), align(self.module, ty));
-                        let at = self.value(&format!("getelementptr inbounds {memory}, ptr {column}, i64 {index}"));
-                        let part = self.value(&format!("load {memory}, ptr {at}, align {align}"));
-                        whole = self.value(&format!("insertvalue {name} {whole}, {memory} {part}, {field}"));
-                    }
-                    whole
+                    self.load_element(&columns, &index, place.ty)
                 }
                 _ => {
                     let address = self.address(place, false);
@@ -2086,6 +2438,11 @@ impl<'w, 'm> Writer<'w, 'm> {
                 self.jump(&end);
                 self.start_block(end);
                 self.value(&format!("phi i1 [ {known}, %{from_left} ], [ {right}, %{from_right} ]"))
+            }
+            TypedExprKind::Binary(op, l, r) if matches!(l.ty.base, Base::Soa { .. }) => {
+                let [l, r] = [l, r].map(|e| self.bytes(e));
+                let same = self.value(&format!("call i1 @apx.rt.same({l}, {r})"));
+                if *op == BinaryOp::Eq { same } else { self.value(&format!("xor i1 {same}, true")) }
             }
             TypedExprKind::Binary(op, l, r) => {
                 let (left, right) = (self.expr(l), self.expr(r));
@@ -2127,7 +2484,7 @@ impl<'w, 'm> Writer<'w, 'm> {
                 self.value(&format!("call {ty} @{from}.{name}.{bits}({})", args.join(", ")))
             }
             TypedExprKind::Print(args) => {
-                let values: Vec<_> = args.iter().map(|x| (self.expr(x), x.ty)).collect();
+                let values: Vec<_> = args.iter().map(|x| (self.printed(x), x.ty)).collect();
                 if self.output.device {
                     self.device_print(&values);
                 } else {
@@ -2137,11 +2494,21 @@ impl<'w, 'm> Writer<'w, 'm> {
                 String::new()
             }
             TypedExprKind::PrintTo(to, args) => {
-                let TypedExprKind::Borrow(place) = &to.kind else { unreachable!("sema only allows a borrow") };
-                let (columns, size) = self.columns(place);
+                let grows = matches!(to.ty.base, Base::Soa { grows: true, .. });
+                if grows {
+                    let values: Vec<_> = args.iter().map(|x| (self.printed(x), x.ty)).collect();
+                    let (header, _) = self.growing(to);
+                    return self.print_to_list(&header, &values);
+                }
+                let (columns, size) = self.borrowed(to);
                 self.touch(&columns[0], true);
-                let values: Vec<_> = args.iter().map(|x| (self.expr(x), x.ty)).collect();
+                let values: Vec<_> = args.iter().map(|x| (self.printed(x), x.ty)).collect();
                 self.print_to(&format!("ptr {}, i64 {size}", columns[0]), &values)
+            }
+            TypedExprKind::Builtin(builtin, args) => self.builtin(*builtin, args, e.ty, e.span),
+            TypedExprKind::With(local, parts) => {
+                self.let_stmt(*local, &parts[0]);
+                self.expr(&parts[1])
             }
             TypedExprKind::If(parts) => {
                 let [cond, then, otherwise] = &**parts;
@@ -2177,6 +2544,136 @@ impl<'w, 'm> Writer<'w, 'm> {
         }
     }
 
+    fn builtin(&mut self, builtin: Builtin, args: &[TypedExpr], ty: Ty, span: Span) -> String {
+        match builtin {
+            Builtin::Push => {
+                let value = self.expr(&args[1]);
+                let (header, element) = self.growing(&args[0]);
+                let (columns, len, longer) = self.make_room(&header, element, "1");
+                self.store_element(&columns, &len, args[1].ty, &value);
+                self.store(&header, Ty::USIZE, &longer);
+            }
+            Builtin::Pop => {
+                let (header, element) = self.growing(&args[0]);
+                let (columns, len) = self.read_list(&header, element);
+                let some = self.value(&format!("icmp ne i64 {len}, 0"));
+                self.require(&some, "there is nothing left to `pop`", ["0", "0"], span);
+                let last = self.value(&format!("sub i64 {len}, 1"));
+                let value = self.load_element(&columns, &last, ty);
+                self.store(&header, Ty::USIZE, &last);
+                return value;
+            }
+            Builtin::Resize => {
+                let count = self.expr(&args[1]);
+                let fits = self.value(&format!("icmp ule i64 {count}, {}", 1u64 << 48));
+                self.require(&fits, "a `soa` cannot have a length of %llu", [&count, "0"], args[1].span);
+                let (header, element) = self.growing(&args[0]);
+                let name = self.module.structs[element].name;
+                self.line(&format!("call void @apx.rt.resize.{name}(ptr {header}, i64 {count})"));
+            }
+            Builtin::Append => {
+                let (from, count) = self.borrowed(&args[1]);
+                from.iter().for_each(|column| self.touch(column, false));
+                let (header, element) = self.growing(&args[0]);
+                let (columns, len, longer) = self.make_room(&header, element, &count);
+                for (field, (to, from)) in columns.iter().zip(from).enumerate() {
+                    let ty = self.field_type(element, field);
+                    let memory = self.memory_type(ty);
+                    let to = self.value(&format!("getelementptr inbounds {memory}, ptr {to}, i64 {len}"));
+                    let bytes = self.value(&format!("mul i64 {count}, {}", align(self.module, ty)));
+                    self.line(&format!(
+                        "call void @llvm.memcpy.p0.p0.i64(ptr {to}, ptr {from}, i64 {bytes}, i1 false)"
+                    ));
+                }
+                self.store(&header, Ty::USIZE, &longer);
+            }
+            Builtin::Length => {
+                let text = self.expr(&args[0]);
+                return self.length(&args[0], &text);
+            }
+            Builtin::Byte => {
+                let text = self.expr(&args[0]);
+                let index = self.expr(&args[1]);
+                let len = self.length(&args[0], &text);
+                let ok = self.value(&format!("icmp ult i64 {index}, {len}"));
+                self.require(&ok, "index %llu is out of range for length %llu", [&index, &len], args[1].span);
+                return self.load_element(&[text], &index, Ty::U8);
+            }
+            Builtin::Name => {
+                let Base::Enum(id) = args[0].ty.base else { unreachable!("sema checked this") };
+                let value = self.expr(&args[0]);
+                let names = self.output.names(id, &self.module.enums[id]);
+                let at = self.value(&format!("getelementptr inbounds ptr, ptr {names}, i32 {value}"));
+                return self.value(&format!("load ptr, ptr {at}, align 8"));
+            }
+            Builtin::ReadFile => {
+                let path = self.bytes(&args[0]);
+                let header = self.value_type(ty);
+                let list = format!("%{}", self.new_label("file.list"));
+                self.alloca(&list, &header, 8);
+                self.line(&format!("store {header} zeroinitializer, ptr {list}, align 8"));
+                self.output.uses_bytes = true;
+                let ok = self.value(&format!("call i1 @apx.file.read({path}, ptr {list})"));
+                self.require_file(&ok, "cannot read", &path, args[0].span);
+                return self.load(&list, ty);
+            }
+            Builtin::WriteFile => {
+                let [path, text] = [0, 1].map(|i| self.bytes(&args[i]));
+                self.output.uses_bytes = true;
+                let ok = self.value(&format!("call i1 @apx.file.write({path}, {text})"));
+                self.require_file(&ok, "cannot write", &path, args[0].span);
+            }
+            Builtin::FileExists => {
+                let path = self.bytes(&args[0]);
+                self.output.uses_bytes = true;
+                return self.value(&format!("call i1 @apx.file.exists({path})"));
+            }
+            Builtin::ReadLine => {
+                let (header, _) = self.growing(&args[0]);
+                self.output.uses_bytes = true;
+                return self.value(&format!("call i1 @apx.file.line(ptr {header})"));
+            }
+            Builtin::Argument => {
+                let index = self.expr(&args[0]);
+                self.output.uses_args = true;
+                self.output.uses_bytes = true;
+                let count = self.value("load i64, ptr @apx.os.arg_count");
+                let ok = self.value(&format!("icmp ult i64 {index}, {count}"));
+                let message = "there is no argument %llu: the program got %llu";
+                self.require(&ok, message, [&index, &count], args[0].span);
+                let all = self.value("load ptr, ptr @apx.os.arg_list");
+                let at = self.value(&format!("getelementptr inbounds ptr, ptr {all}, i64 {index}"));
+                return self.value(&format!("load ptr, ptr {at}, align 8"));
+            }
+            Builtin::ArgumentCount => {
+                self.output.uses_args = true;
+                self.output.uses_bytes = true;
+                return self.value("load i64, ptr @apx.os.arg_count");
+            }
+            Builtin::Slice | Builtin::Bytes => unreachable!("only used through `borrowed`"),
+        }
+        String::new()
+    }
+
+    /// The address and the length of borrowed bytes, as two arguments of a call.
+    fn bytes(&mut self, e: &TypedExpr) -> String {
+        let (columns, len) = self.borrowed(e);
+        self.touch(&columns[0], false);
+        format!("ptr {}, i64 {len}", columns[0])
+    }
+
+    /// A value for `print`. Of borrowed bytes, what `bytes` gives.
+    fn printed(&mut self, e: &TypedExpr) -> String {
+        if let Base::Soa { .. } = e.ty.base { self.bytes(e) } else { self.expr(e) }
+    }
+
+    /// Stops the program with the name of the file, whose address and length are in `path`.
+    fn require_file(&mut self, ok: &str, what: &str, path: &str, span: Span) {
+        let (address, len) = path.split_once(", i64 ").expect("made by `bytes`");
+        let address = self.value(&format!("ptrtoint {address} to i64"));
+        self.require(ok, &format!("{what} `%.*s`"), [len, &address], span);
+    }
+
     /// Code that prints one line, with `runtime/print.ll`.
     fn print(&mut self, values: &[(String, Ty)]) -> String {
         let before = std::mem::take(&mut self.out);
@@ -2202,6 +2699,7 @@ impl<'w, 'm> Writer<'w, 'm> {
                 ("text", format!("ptr {word}"))
             }
             Base::Str => ("text", format!("ptr {value}")),
+            Base::Soa { .. } => ("piece", value.into()),
             Base::F32 => ("float", format!("double {}, i64 7", self.cast(value, ty, Ty::value(Base::F64)))),
             Base::F64 => ("float", format!("double {value}, i64 15")),
             Base::Usize => ("usize", format!("i64 {value}")),
@@ -2219,7 +2717,9 @@ impl<'w, 'm> Writer<'w, 'm> {
                 used = self.value(&format!("call i64 @apx.print.add({to}, i64 {used}, ptr @apx.print.space, i64 1)"));
             }
             let (function, operands) = self.printer(value, *ty);
-            used = if function == "text" {
+            used = if function == "piece" {
+                self.value(&format!("call i64 @apx.print.add({to}, i64 {used}, {operands})"))
+            } else if function == "text" {
                 // Can be longer than the buffer that numbers go through.
                 let bytes = self.value(&format!("call i64 @strlen({operands})"));
                 self.value(&format!("call i64 @apx.print.add({to}, i64 {used}, {operands}, i64 {bytes})"))
@@ -2231,6 +2731,34 @@ impl<'w, 'm> Writer<'w, 'm> {
         }
         self.line("call void @apx.print.unlock()");
         used
+    }
+
+    /// The same, but at the end of a `soa` that grows, so everything fits.
+    fn print_to_list(&mut self, header: &str, values: &[(String, Ty)]) -> String {
+        self.output.uses_bytes = true;
+        let before = self.load(header, Ty::USIZE);
+        self.line("call void @apx.print.begin()");
+        for (i, (value, ty)) in values.iter().enumerate() {
+            if i > 0 {
+                self.line(&format!("call void @apx.bytes.add(ptr {header}, ptr @apx.print.space, i64 1)"));
+            }
+            let (function, operands) = self.printer(value, *ty);
+            match function {
+                "piece" => self.line(&format!("call void @apx.bytes.add(ptr {header}, {operands})")),
+                "text" => {
+                    let bytes = self.value(&format!("call i64 @apx.rt.length({operands})"));
+                    self.line(&format!("call void @apx.bytes.add(ptr {header}, {operands}, i64 {bytes})"));
+                }
+                _ => {
+                    let mark = self.value("call i64 @apx.print.mark()");
+                    self.line(&format!("call void @apx.print.{function}({operands}, i16 32)"));
+                    self.line(&format!("call void @apx.bytes.move(ptr {header}, i64 {mark})"));
+                }
+            }
+        }
+        self.line("call void @apx.print.unlock()");
+        let after = self.load(header, Ty::USIZE);
+        self.value(&format!("sub i64 {after}, {before}"))
     }
 
     /// Leaves the number of a function and the values it should print in a buffer that the CPU reads after the loop.
@@ -2281,9 +2809,16 @@ impl<'w, 'm> Writer<'w, 'm> {
         }
         let mut operands = Vec::new();
         for arg in args {
-            match (&arg.kind, arg.ty.base) {
-                (TypedExprKind::Borrow(place), Base::Soa { .. }) => {
-                    let (columns, len) = self.columns(place);
+            match arg.ty.base {
+                Base::Soa { grows: true, .. } => {
+                    // A function that starts loops on the GPU itself takes care of what it needs.
+                    let tracked = self.tracked;
+                    self.tracked &= !self.output.starters[id];
+                    operands.push(format!("ptr {}", self.growing(arg).0));
+                    self.tracked = tracked;
+                }
+                Base::Soa { .. } => {
+                    let (columns, len) = self.borrowed(arg);
                     // A function that starts loops on the GPU itself takes care of what it needs.
                     if self.tracked && !self.output.starters[id] {
                         columns.iter().for_each(|column| self.touch(column, arg.ty.by == By::Mut));
@@ -2394,6 +2929,7 @@ impl<'w, 'm> Writer<'w, 'm> {
     }
 
     fn cast(&mut self, value: &str, from: Ty, to: Ty) -> String {
+        let from = if from.is_enum() { Ty::value(Base::I32) } else { from };
         let (a, b) = (self.value_type(from), self.value_type(to));
         let vector = is_slow_cast(from, to) && self.for_simd() && !self.output.device;
         let instruction = match (from.is_float(), to.is_float()) {
