@@ -184,9 +184,12 @@ Runs several passes at once in vector registers. In return:
 
 Floats are rounded after every operation. For a fused multiply-add, which is faster and more precise, write `fma`.
 
-`sin`, `cos`, `exp`, `ln` and `pow` handle several numbers at once here too, where an ordinary loop calls the C library
-for each one. Results can differ from the C library's in the last digit. Nanoseconds for each number, on one core of the
-PC in the benchmark, with Windows (Linux has a faster C library, so the gain is smaller there):
+`sin`, `cos`, `exp`, `ln` and `pow` handle several numbers at once here too. So do ordinary loops, if the compiler expects
+that they can become vector code. That rules out loops with another loop, `break`, `return` or `print` inside, and those
+where a pass needs what an earlier one has written. Everything else on the CPU calls the C library for each number.
+
+Results can differ from the C library's in the last digit. Nanoseconds for each number, on one core of the PC in the
+benchmark, with Windows (Linux has a faster C library, so the gain is smaller there):
 
 | | `sin` | `cos` | `exp` | `ln` | `pow` |
 |---|---:|---:|---:|---:|---:|
